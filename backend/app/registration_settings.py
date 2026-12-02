@@ -87,17 +87,20 @@ class RegistrationSettings(BaseSettings):
                     self.registration_email_requests, self.registration_email_window_seconds
                 ),
             ),
-            email_sender=SmtpVerificationSender(
-                host=self.smtp_host, port=self.smtp_port, sender=self.smtp_sender,
-                verification_page=self.verification_page,
-                username=self.smtp_username, password=self.smtp_password,
-                starttls=self.smtp_starttls,
-                tls_context=(
-                    ssl.create_default_context(cafile=str(self.smtp_ca_file))
-                    if self.smtp_ca_file is not None else None
-                ),
-            ),
+            email_sender=self.verification_sender(),
             consent_versions=self.consent_versions(),
             environment=self.environment,
             verification_ttl=timedelta(minutes=self.verification_ttl_minutes),
+        )
+
+    def verification_sender(self) -> SmtpVerificationSender:
+        return SmtpVerificationSender(
+            host=self.smtp_host, port=self.smtp_port, sender=self.smtp_sender,
+            verification_page=self.verification_page,
+            username=self.smtp_username, password=self.smtp_password,
+            starttls=self.smtp_starttls,
+            tls_context=(
+                ssl.create_default_context(cafile=str(self.smtp_ca_file))
+                if self.smtp_ca_file is not None else None
+            ),
         )

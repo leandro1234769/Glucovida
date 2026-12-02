@@ -31,12 +31,16 @@ class SmtpVerificationSender:
         self._tls_context = tls_context
         self._starttls = starttls
 
-    async def send(self, recipient: str, token: SecretStr) -> None:
+    async def send(self, recipient: str, token: SecretStr, *, email_change: bool = False) -> None:
+        fragment = {"token": token.get_secret_value()}
+        if email_change:
+            fragment["purpose"] = "email-change"
         link = urlunsplit(self._page._replace(
-            fragment=urlencode({"token": token.get_secret_value()})
+            fragment=urlencode(fragment)
         ))
         message = EmailMessage()
-        message["Subject"] = "Verifica tu correo en GlucoVida"
+        message["Subject"] = ("Confirma tu nuevo correo en GlucoVida" if email_change
+                              else "Verifica tu correo en GlucoVida")
         message["From"] = self._sender
         message["To"] = recipient
         message.set_content(f"Abre este enlace para verificar tu correo de GlucoVida:\n\n{link}\n")

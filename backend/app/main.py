@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from datetime import timedelta
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -7,6 +8,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.api.csrf import create_csrf_router
 from app.api.login import create_login_router
+from app.api.profile import router as profile_router
 from app.api.registration import create_registration_router
 from app.database.session import create_database_engine
 from app.infrastructure.redis.registration_limits import RateLimit, RegistrationRateLimiter
@@ -38,6 +40,12 @@ def create_app(settings: RegistrationSettings | None = None) -> FastAPI:
                     app.state.registration_workflow = settings.registration_workflow(redis)
                 if login_enabled:
                     app.state.csrf = csrf
+                    app.state.profile_verification_sender = settings.verification_sender()
+                    app.state.profile_verification_ttl = timedelta(minutes=settings.verification_ttl_minutes)
+                    app.state.profile_limits = RegistrationRateLimiter(
+                        redis, key_secret=settings.rate_limit_key.get_secret_value().encode("utf-8"),
+                        per_ip=RateLimit(30, 300), per_email=RateLimit(10, 300), scope="profile",
+                    )
                     app.state.access_token_signer = AccessTokenSigner(
                         settings.jwt_private_key_file.read_bytes(), settings.jwt_issuer, settings.jwt_audience
                     )
@@ -54,7 +62,9 @@ def create_app(settings: RegistrationSettings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=sorted(settings.allowed_origins),
         allow_credentials=True,
-        allow_methods=["GET", "POST"] if registration_enabled or login_enabled else ["GET"],
+        allow_methods=["GET", "POST", "PATCH"] if login_enabled else (
+            ["GET", "POST"] if registration_enabled else ["GET"]
+        ),
         allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
         expose_headers=["X-CSRF-Token", "Retry-After"],
     )
@@ -63,4 +73,5 @@ def create_app(settings: RegistrationSettings | None = None) -> FastAPI:
         app.include_router(create_registration_router())
     if login_enabled:
         app.include_router(create_login_router())
+        app.include_router(profile_router)
     return app

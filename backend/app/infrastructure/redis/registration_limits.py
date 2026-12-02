@@ -64,6 +64,33 @@ class RegistrationRateLimiter:
             f"rl:{{{self._scope}}}:email:{email_key}": self._per_email,
         })
 
+    async def require_password_requests(self, client_ip: str, session_id: UUID) -> None:
+        address = self._normalize_address(client_ip)
+        await self._require_limits({
+            f"rl:{{password}}:ip:{address}": RateLimit(30, 300),
+            f"rl:{{password}}:session:{session_id}": RateLimit(10, 300),
+        })
+
+    async def require_password_account(self, user_id: UUID) -> None:
+        remaining = await self._redis.pttl(f"rl:{{password}}:blocked:{user_id}")
+        if remaining > 0:
+            raise RegistrationRateLimited(ceil(remaining / 1000))
+
+    async def record_password_failure(self, user_id: UUID) -> None:
+        # Call while holding the database account lock to serialize failure counting.
+        key = f"rl:{{password}}:failures:{user_id}"
+        seconds, microseconds = await self._redis.time()
+        now = seconds * 1000 + microseconds // 1000
+        async with self._redis.pipeline() as pipeline:
+            pipeline.zremrangebyscore(key, "-inf", now - 900_000)
+            pipeline.zadd(key, {uuid4().hex: now})
+            pipeline.pexpire(key, 900_000)
+            pipeline.zcard(key)
+            *_, failures = await pipeline.execute()
+        if failures >= 5:
+            await self._redis.set(f"rl:{{password}}:blocked:{user_id}", "1", ex=900)
+            raise RegistrationRateLimited(900)
+
     async def _require_limits(self, limits: dict[str, RateLimit]) -> None:
         # WATCH ties the admission decision to the same counters written by EXEC.
         for _ in range(8):

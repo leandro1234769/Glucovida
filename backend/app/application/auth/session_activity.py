@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.infrastructure.security.access_tokens import AccessClaims
@@ -55,3 +55,20 @@ async def revoke_session(
             revoke_reason=reason,
         )
     )
+
+
+async def lock_active_account(session: AsyncSession, claims: AccessClaims) -> User:
+    user = await session.get(User, claims.user_id, with_for_update=True, populate_existing=True)
+    active = await session.get(
+        AuthSession, claims.session_id, with_for_update=True, populate_existing=True
+    )
+    now = await session.scalar(select(func.clock_timestamp()))
+    if (
+        user is None or user.account_status != "active" or user.email_verified_at is None
+        or user.auth_version != claims.auth_version
+        or active is None or active.user_id != user.id
+        or active.auth_version_at_creation != claims.auth_version or active.revoked_at is not None
+        or active.absolute_expires_at <= now or active.last_activity_at <= now - SESSION_IDLE_TIMEOUT
+    ):
+        raise SessionExpired
+    return user

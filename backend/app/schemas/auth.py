@@ -1,7 +1,7 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, SecretStr, StrictBool, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, SecretStr, StrictBool, StringConstraints
 from pydantic import field_validator
 
 
@@ -52,28 +52,40 @@ class VerificationResendInput(BaseModel):
         return value
 
 
+def validate_person_name(value: str) -> str:
+    if "\x00" in value:
+        raise ValueError("Names must not contain null characters")
+    return value
+
+
+GivenNames = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80),
+    AfterValidator(validate_person_name),
+]
+Surnames = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100),
+    AfterValidator(validate_person_name),
+]
+
+
+def validate_new_password(value: SecretStr) -> SecretStr:
+    password = value.get_secret_value()
+    if len(password) < 8 or not password.strip():
+        raise ValueError("Password must contain at least 8 characters and not be blank")
+    if len(password.encode("utf-8")) > 72:
+        raise ValueError("Password must be at most 72 UTF-8 bytes")
+    return value
+
+
+NewPassword = Annotated[SecretStr, AfterValidator(validate_new_password)]
+
+
 class RegistrationInput(VerificationResendInput):
-    names: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
-    surnames: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
-    password: SecretStr
+    names: GivenNames
+    surnames: Surnames
+    password: NewPassword
     consent: RegistrationConsentInput
 
-    @field_validator("names", "surnames")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        if "\x00" in value:
-            raise ValueError("Names must not contain null characters")
-        return value
-
-    @field_validator("password")
-    @classmethod
-    def validate_password(cls, value: SecretStr) -> SecretStr:
-        password = value.get_secret_value()
-        if len(password) < 8 or not password.strip():
-            raise ValueError("Password must contain at least 8 characters and not be blank")
-        if len(password.encode("utf-8")) > 72:
-            raise ValueError("Password must be at most 72 UTF-8 bytes")
-        return value
 
 
 class RegistrationResult(BaseModel):
@@ -93,3 +105,15 @@ class LoginInput(VerificationResendInput):
         if not password or len(password.encode("utf-8")) > 72:
             raise ValueError("Invalid password length")
         return value
+
+
+class PasswordChangeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    current_password: SecretStr
+    new_password: NewPassword
+
+    @field_validator("current_password")
+    @classmethod
+    def validate_current_password(cls, value: SecretStr) -> SecretStr:
+        return LoginInput.validate_password_size(value)

@@ -19,7 +19,7 @@ from app.application.auth import consent, login, registration
 from app.application.auth.registration_workflow import RegistrationContext, RegistrationWorkflow
 from app.infrastructure.redis.registration_limits import RateLimit, RegistrationRateLimiter
 from app.infrastructure.security.csrf import CsrfProtection, CsrfRejected
-from app.models import AuditEvent, AuthRefreshToken, AuthSession, ConsentEvidence, EmailVerificationToken, User
+from app.models import AuditEvent, AuthRefreshToken, AuthSession, ConsentEvidence, EmailVerificationToken, PendingEmailChange, User
 from app.schemas.auth import ConsentVersions, LoginInput, RegistrationInput
 
 
@@ -411,6 +411,8 @@ def test_http_login_refresh_reuse_and_inactivity(database, emails, tmp_path):
             account_status="active", email_verified_at=text("now()")
         ))
 
+    another = register(registration_input(emails[1]))
+
     key_path = tmp_path / "test-jwt.pem"
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     key_path.write_bytes(private_key.private_bytes(
@@ -485,6 +487,32 @@ def test_http_login_refresh_reuse_and_inactivity(database, emails, tmp_path):
                 assert claims.user_id == user.user_id
                 access = {"Authorization": f"Bearer {payload['access_token']}"}
                 assert (await http.get("/protected", headers=access)).status_code == 200
+
+                profile_url = "/api/v1/me"
+                assert (await http.get(profile_url)).status_code == 401
+                profile = await http.get(profile_url, headers=access)
+                assert profile.status_code == 200 and profile.headers["Cache-Control"] == "no-store"
+                assert set(profile.json()) == {"id", "names", "surnames", "email", "updated_at"}
+                assert profile.json()["id"] == str(user.user_id)
+                assert profile.json()["email"] == email
+
+                csrf_headers = {
+                    **access, "Origin": origin, "X-CSRF-Token": response.headers["X-CSRF-Token"],
+                }
+                assert (await http.patch(profile_url, json={"names": "Luz"}, headers=access)).status_code == 403
+                for rejected in ({}, {"names": None}, {"surnames": "  "}, {"names": "a" * 81},
+                                 {"email": "different@example.com"}, {"id": str(another.user_id)}):
+                    result = await http.patch(profile_url, json=rejected, headers=csrf_headers)
+                    assert result.status_code == 400
+
+                changed = await http.patch(profile_url, json={"names": "  Luz  "}, headers=csrf_headers)
+                assert changed.status_code == 200
+                assert changed.json()["names"] == "Luz"
+                assert changed.json()["surnames"] == profile.json()["surnames"]
+                assert changed.json()["updated_at"] != profile.json()["updated_at"]
+                assert (await http.get(profile_url, headers=access)).json() == changed.json()
+                with engine.connect() as connection:
+                    assert connection.scalar(select(User.names).where(User.id == another.user_id)) == "Ana"
                 with engine.begin() as connection:
                     stored_hash = connection.scalar(select(AuthRefreshToken.token_hash).where(
                         AuthRefreshToken.session_id == claims.session_id
@@ -569,6 +597,7 @@ def test_http_login_refresh_reuse_and_inactivity(database, emails, tmp_path):
                     refresh_url, headers=refresh_headers(successor, new_csrf)
                 )).status_code == 401
                 assert (await http.get("/protected", headers=access)).status_code == 401
+                assert (await http.get("/api/v1/me", headers=access)).status_code == 401
                 with engine.connect() as connection:
                     assert connection.scalar(select(AuthSession.revoke_reason).where(
                         AuthSession.id == claims.session_id
@@ -663,6 +692,125 @@ def test_http_login_refresh_reuse_and_inactivity(database, emails, tmp_path):
                         assert connection.scalars(select(AuditEvent.event_type).where(
                             AuditEvent.session_id == target
                         )).all() == ["logout"]
+
+                from app.infrastructure.email.verification import VerificationDeliveryError
+
+                _, email_jwt, email_headers = await start_device()
+                email_headers["Authorization"] = f"Bearer {email_jwt}"
+                changed_address = f"{uuid4()}@example.com"
+                emails.append(changed_address)
+                profile_key = hmac.digest(rate_key.encode(), str(user.user_id).encode(), "sha256").hex()
+                refresh_keys.extend((f"rl:{{profile}}:ip:{ip}", f"rl:{{profile}}:email:{profile_key}"))
+                sender = AsyncMock()
+                app.state.profile_verification_sender = sender
+                change_url = "/api/v1/me/email-change"
+                confirmation_url = f"{change_url}/confirm"
+                change_body = {"email": changed_address.upper(), "current_password": PASSWORD}
+                assert (await http.post(change_url, json=change_body)).status_code == 403
+                assert (await http.post(change_url, json={
+                    **change_body, "current_password": "incorrect",
+                }, headers=email_headers)).status_code == 403
+                assert (await http.post(change_url, json={
+                    **change_body, "email": emails[1],
+                }, headers=email_headers)).status_code == 409
+
+                sender.send.side_effect = VerificationDeliveryError
+                assert (await http.post(change_url, json=change_body, headers=email_headers)).status_code == 503
+                old_token = sender.send.call_args.args[1].get_secret_value()
+                with engine.connect() as connection:
+                    assert connection.scalar(select(User.email).where(User.id == user.user_id)) == email
+                    assert connection.scalar(select(PendingEmailChange.token_hash).where(
+                        PendingEmailChange.user_id == user.user_id,
+                    )) == sha256(old_token.encode()).digest()
+
+                sender.send.side_effect = None
+                assert (await http.post(change_url, json=change_body, headers=email_headers)).status_code == 202
+                new_email, secret = sender.send.call_args.args
+                assert new_email == changed_address and sender.send.call_args.kwargs == {"email_change": True}
+                assert (await http.post(confirmation_url, json={"token": old_token}, headers=email_headers)).status_code == 400
+                assert (await http.post(confirmation_url, json={
+                    "token": secret.get_secret_value(),
+                }, headers=email_headers)).status_code == 204
+                assert (await http.post(confirmation_url, json={
+                    "token": secret.get_secret_value(),
+                }, headers=email_headers)).status_code == 400
+                with engine.connect() as connection:
+                    assert connection.scalar(select(User.email).where(User.id == user.user_id)) == changed_address
+                    assert connection.scalar(select(PendingEmailChange.user_id).where(
+                        PendingEmailChange.user_id == user.user_id,
+                    )) is None
+
+                changed_key = hmac.digest(rate_key.encode(), changed_address.encode(), "sha256").hex()
+                refresh_keys.append(f"rl:{{login}}:email:{changed_key}")
+
+                async def login_with_password(password):
+                    fresh = await http.get("/api/v1/auth/csrf", headers={"Origin": origin})
+                    return await http.post(url, json={"email": changed_address, "password": password},
+                                           headers={"Origin": origin, "X-CSRF-Token": fresh.json()["csrf_token"]})
+
+                password_url = "/api/v1/me/password"
+                new_password = "Replacement-password-321"
+                change = {"current_password": PASSWORD, "new_password": new_password}
+                initiator = signer.decode(email_jwt)
+                blocked_key = f"rl:{{password}}:blocked:{user.user_id}"
+                failures_key = f"rl:{{password}}:failures:{user.user_id}"
+                refresh_keys.extend((
+                    blocked_key, failures_key, f"rl:{{password}}:ip:{ip}",
+                    f"rl:{{password}}:session:{initiator.session_id}",
+                ))
+                assert (await http.patch(password_url, json=change)).status_code == 403
+                assert (await http.patch(password_url, json={
+                    **change, "new_password": "short",
+                }, headers=email_headers)).status_code == 400
+                for attempt in range(5):
+                    denied = await http.patch(password_url, json={
+                        **change, "current_password": "incorrect",
+                    }, headers=email_headers)
+                    assert denied.status_code == (429 if attempt == 4 else 401)
+                blocked = await http.patch(password_url, json=change, headers=email_headers)
+                assert blocked.status_code == 429 and 0 < int(blocked.headers["Retry-After"]) <= 900
+
+                other_login = await login_with_password(PASSWORD)
+                assert other_login.status_code == 200
+                other_jwt = other_login.json()["access_token"]
+                other_claims = signer.decode(other_jwt)
+                refresh_keys.append(f"rl:{{refresh}}:session:{other_claims.session_id}")
+                other_cookies = SimpleCookie()
+                other_cookies.load(other_login.headers.get_list("set-cookie")[0])
+                other_refresh = refresh_headers(
+                    other_cookies["__Host-gv_refresh"].value, other_login.headers["X-CSRF-Token"]
+                )
+
+                # Simulate the end of the Redis failure window and temporary block.
+                await redis.delete(blocked_key, failures_key)
+                result = await http.patch(password_url, json=change, headers=email_headers)
+                assert result.status_code == 204
+                expired_cookies = SimpleCookie()
+                for value in result.headers.get_list("set-cookie"):
+                    expired_cookies.load(value)
+                assert set(expired_cookies) == {"__Host-gv_refresh", "__Host-gv_csrf"}
+                assert all(cookie["max-age"] == "0" for cookie in expired_cookies.values())
+                assert (await http.get("/api/v1/me", headers=email_headers)).status_code == 401
+                assert (await http.get("/api/v1/me", headers={
+                    "Authorization": f"Bearer {other_jwt}",
+                })).status_code == 401
+                assert (await http.post(refresh_url, headers=other_refresh)).status_code == 401
+
+                with engine.connect() as connection:
+                    version = connection.scalar(select(User.auth_version).where(User.id == user.user_id))
+                    assert version == initiator.auth_version + 1
+                    for active_id in (initiator.session_id, other_claims.session_id):
+                        assert connection.scalar(select(AuthSession.revoke_reason).where(
+                            AuthSession.id == active_id,
+                        )) == "password_change"
+                        assert connection.scalar(select(AuthRefreshToken.revoke_reason).where(
+                            AuthRefreshToken.session_id == active_id,
+                        )) == "password_change"
+                    assert connection.scalar(select(AuditEvent.outcome).where(
+                        AuditEvent.user_id == user.user_id, AuditEvent.event_type == "password_changed",
+                    )) == "success"
+                assert (await login_with_password(PASSWORD)).status_code == 401
+                assert (await login_with_password(new_password)).status_code == 200
 
             finally:
                 await redis.delete(*keys, *refresh_keys)

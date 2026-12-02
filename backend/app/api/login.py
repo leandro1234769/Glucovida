@@ -121,11 +121,15 @@ def create_login_router() -> APIRouter:
         await logout_session(session, claims, raw_token)
 
         response = Response(status_code=204, headers={"Cache-Control": "no-store"})
-        response.delete_cookie(REFRESH_COOKIE, path="/", httponly=True, secure=True, samesite="strict")
-        response.delete_cookie(CSRF_COOKIE, path="/", secure=True, samesite="strict")
+        clear_auth_cookies(response)
         return response
 
     return router
+
+
+def clear_auth_cookies(response: Response) -> None:
+    response.delete_cookie(REFRESH_COOKIE, path="/", httponly=True, secure=True, samesite="strict")
+    response.delete_cookie(CSRF_COOKIE, path="/", secure=True, samesite="strict")
 
 
 def _issue_credentials(

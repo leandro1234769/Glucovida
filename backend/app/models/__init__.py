@@ -11,7 +11,10 @@ from app.models.consent import RegistrationConsent
 
 from app.models.consent_evidence import ConsentEvidence
 
+from app.models.email_change import PendingEmailChange
+
 __all__ = [
+    "PendingEmailChange",
     "ConsentEvidence",
     "RegistrationConsent",
     "User",
