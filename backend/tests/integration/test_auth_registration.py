@@ -909,12 +909,14 @@ def test_http_login_refresh_reuse_and_inactivity(database, emails, tmp_path):
 
 def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(database, emails, tmp_path):
     from datetime import datetime, timezone
+    from uuid import UUID
 
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
     from httpx import ASGITransport, AsyncClient
 
     from app.main import create_app
+    from app.application.glucose.purge import purge_due_measurements
     from app.models import GlucoseMeasurement, GlucoseMeasurementEdit
     from sqlalchemy import event
     from app.registration_settings import RegistrationSettings
@@ -1076,6 +1078,51 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
                     "notes": {"before": "Sintetica", "after": None},
                 }
             assert (await http.get(edit_url, headers=one)).json() == edited
+            confirmation = {"confirm": True, "expected_version": edited["version"]}
+            assert (await http.request("DELETE", edit_url, json=confirmation, headers=two)).status_code == 404
+            assert (await http.request("DELETE", edit_url, json=confirmation, headers={
+                **one, "X-CSRF-Token": "invalid",
+            })).status_code == 403
+            assert (await http.request("DELETE", edit_url, json={
+                **confirmation, "confirm": False,
+            }, headers=one)).status_code == 400
+            assert (await http.request("DELETE", edit_url, json={
+                **confirmation, "expected_version": 1,
+            }, headers=one)).status_code == 409
+
+            def fail_delete_audit(mapper, connection, event_row):
+                if event_row.event_type == "glucose_measurement_deleted":
+                    raise IntegrityError("simulated delete audit failure", None, RuntimeError("audit unavailable"))
+
+            event.listen(AuditEvent, "before_insert", fail_delete_audit)
+            try:
+                failed = await http.request("DELETE", edit_url, json=confirmation, headers=one)
+                assert failed.status_code == 503
+            finally:
+                event.remove(AuditEvent, "before_insert", fail_delete_audit)
+            assert (await http.get(edit_url, headers=one)).status_code == 200
+
+            response = await http.request("DELETE", edit_url, json=confirmation, headers=one)
+            assert response.status_code == 204 and not response.content
+            assert (await http.request("DELETE", edit_url, json=confirmation, headers=one)).status_code == 404
+            assert (await http.get(edit_url, headers=one)).status_code == 404
+            assert (await http.patch(edit_url, json={**edit, "expected_version": 2}, headers=one)).status_code == 404
+            remaining = await http.get(url, headers=one)
+            assert len(remaining.json()["items"]) == 1
+            assert remaining.json()["items"][0]["id"] != primary_id
+            assert len((await http.get(url, headers=two)).json()["items"]) == 2
+            with engine.connect() as connection:
+                tombstone = connection.execute(select(GlucoseMeasurement.__table__).where(
+                    GlucoseMeasurement.id == UUID(primary_id),
+                )).one()
+                assert tombstone.purge_after - tombstone.deleted_at == timedelta(days=30)
+                delete_event = connection.execute(select(AuditEvent.__table__).where(
+                    AuditEvent.user_id == owner.user_id, AuditEvent.event_type == "glucose_measurement_deleted",
+                )).one()
+                assert delete_event.metadata == {"measurement_id": primary_id}
+            async with sessions() as db:
+                assert await purge_due_measurements(db) == 0
+
 
 
 
@@ -1105,5 +1152,33 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
             assert (await http.get(url, headers=one)).status_code == 401
             assert (await http.get(f"{url}/{primary_id}", headers=one)).status_code == 401
             assert (await http.patch(edit_url, json=edit, headers=one)).status_code == 401
+            assert (await http.request("DELETE", edit_url, json=confirmation, headers=one)).status_code == 401
+
+            # Simulate a deadline already reached without deleting any real data.
+            with engine.begin() as connection:
+                connection.execute(update(GlucoseMeasurement).where(
+                    GlucoseMeasurement.id == tombstone.id,
+                ).values(deleted_at=text("now() - interval '721 hours'"),
+                         purge_after=text("now() - interval '1 hour'")))
+            purge_event_filter = (
+                AuditEvent.event_type == "glucose_measurement_purged",
+                AuditEvent.event_metadata["measurement_id"].astext == primary_id,
+            )
+            try:
+                async with sessions() as db:
+                    assert await purge_due_measurements(db) == 1
+                    assert await purge_due_measurements(db) == 0
+                with engine.connect() as connection:
+                    assert connection.scalar(select(GlucoseMeasurement.id).where(
+                        GlucoseMeasurement.id == tombstone.id,
+                    )) is None
+                    assert connection.scalar(select(GlucoseMeasurementEdit.id).where(
+                        GlucoseMeasurementEdit.measurement_id == tombstone.id,
+                    )) is None
+                    assert connection.scalar(select(AuditEvent.id).where(*purge_event_filter)) is not None
+            finally:
+                with engine.begin() as connection:
+                    connection.execute(delete(AuditEvent).where(*purge_event_filter))
+
 
     runner.run(run())

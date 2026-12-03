@@ -13,13 +13,13 @@ from app.application.auth.consent import HealthDataAuthorizationRequired
 from app.application.auth.session_activity import SessionExpired
 from app.application.glucose.measurements import (
     DuplicateMeasurement, MeasurementNotFound, MeasurementTimeInvalid, StaleMeasurement,
-    edit_measurement, get_measurement, list_measurements, record_measurement,
+    delete_measurement, edit_measurement, get_measurement, list_measurements, record_measurement,
 )
 from app.database.session import get_db
 from app.infrastructure.security.access_tokens import AccessClaims
 from app.schemas.glucose import (
     GlucoseHistoryQuery, GlucoseHistoryResponse, GlucoseMeasurementInput, GlucoseMeasurementResponse,
-    GlucoseMeasurementUpdate,
+    GlucoseMeasurementDelete, GlucoseMeasurementUpdate,
 )
 
 
@@ -139,3 +139,33 @@ async def patch_measurement(
 
     response.headers["Cache-Control"] = "no-store"
     return result
+
+
+@router.delete(
+    "/measurements/{measurement_id}", status_code=204, response_class=Response,
+    dependencies=[Depends(require_csrf)],
+)
+async def remove_measurement(
+    request: Request, measurement_id: UUID,
+    claims: Annotated[AccessClaims, Depends(require_access_session)],
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> Response:
+    confirmation = await read_payload(request, GlucoseMeasurementDelete)
+    try:
+        await delete_measurement(
+            session, claims, measurement_id, confirmation,
+            required_version=request.app.state.health_data_version,
+            environment=request.app.state.health_data_environment,
+        )
+    except HealthDataAuthorizationRequired:
+        raise HTTPException(403, "Health data authorization required") from None
+    except SessionExpired:
+        raise HTTPException(401, "Invalid or expired session") from None
+    except MeasurementNotFound:
+        raise HTTPException(404, "Measurement not found", headers={"Cache-Control": "no-store"}) from None
+    except StaleMeasurement:
+        raise HTTPException(409, "Reload the measurement before deleting") from None
+    except SQLAlchemyError:
+        raise HTTPException(503, "Could not delete measurement") from None
+
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})

@@ -172,3 +172,25 @@ La eliminación lógica no equivale a la eliminación física inmediata. El sist
 13. Los registros eliminados no reaparecen en consultas ordinarias tras una actualización del historial.
 14. El tratamiento de las copias de seguridad está contemplado en la política de eliminación.
 15. La eliminación y conservación de los datos se ajustan a las reglas de protección de datos aplicables.
+
+## Contrato HTTP en desarrollo y pruebas
+
+- La interfaz muestra la fecha y hora de la medición obtenidas del detalle.
+  Si la persona confirma, envía `DELETE /api/v1/glucose/measurements/{id}`
+  con JSON: `{"confirm": true, "expected_version": 2}`. El servidor
+  exige sesión vigente, titularidad, autorización de salud y CSRF.
+- Un borrado exitoso devuelve `204`. Un registro ajeno, eliminado o
+  inexistente devuelve `404`. Una versión desactualizada devuelve `409`
+  para volver a consultar y confirmar la medición.
+- El sistema guarda fecha de eliminación y vencimiento a las 720 horas,
+  junto con un evento de auditoría sin valor ni notas. Excluye el registro
+  del historial, el detalle, la edición y la detección de duplicados.
+- La tarea operativa `python -m app.application.glucose.purge --batch-size 100`
+  toma `DATABASE_URL` del entorno. Depura un lote de registros vencidos,
+  elimina en cascada sus versiones de edición y registra el resultado
+  sin datos clínicos. Los fallos permiten reintentar el lote. La
+  periodicidad debe configurarse en el despliegue según la política de
+  conservación aplicable.
+- La reversión de la migración se bloquea cuando existe historial de
+  eliminación o depuración para preservar la evidencia y evitar que
+  reaparezcan mediciones eliminadas.

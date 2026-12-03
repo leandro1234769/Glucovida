@@ -11,7 +11,7 @@ from app.infrastructure.security.access_tokens import AccessClaims
 from app.legal.catalog import Environment
 from app.models import AuditEvent, GlucoseMeasurement, GlucoseMeasurementEdit
 from app.schemas.glucose import (
-    GlucoseHistoryQuery, GlucoseHistoryResponse, GlucoseMeasurementInput,
+    GlucoseHistoryQuery, GlucoseHistoryResponse, GlucoseMeasurementDelete, GlucoseMeasurementInput,
     GlucoseMeasurementFields, GlucoseMeasurementResponse, GlucoseMeasurementSummary,
     GlucoseMeasurementUpdate,
 )
@@ -40,6 +40,7 @@ async def record_measurement(
             existing_id = await session.scalar(
                 select(GlucoseMeasurement.id).where(
                     GlucoseMeasurement.user_id == owner_id,
+                    GlucoseMeasurement.deleted_at.is_(None),
                     GlucoseMeasurement.measured_at == data.measured_at,
                     GlucoseMeasurement.unit == data.unit,
                     GlucoseMeasurement.value == data.value,
@@ -82,7 +83,7 @@ async def list_measurements(
         statement = select(
             measurement.id, measurement.value, measurement.unit,
             measurement.measured_at, measurement.context,
-        ).where(measurement.user_id == owner_id)
+        ).where(measurement.user_id == owner_id, measurement.deleted_at.is_(None))
         if filters.from_at is not None:
             statement = statement.where(measurement.measured_at >= filters.from_at)
         if filters.to_at is not None:
@@ -111,6 +112,7 @@ async def get_measurement(
         measurement = await session.scalar(select(GlucoseMeasurement).where(
             GlucoseMeasurement.id == measurement_id,
             GlucoseMeasurement.user_id == owner_id,
+            GlucoseMeasurement.deleted_at.is_(None),
         ))
         return GlucoseMeasurementResponse.model_validate(measurement) if measurement is not None else None
 
@@ -141,6 +143,7 @@ async def edit_measurement(
             select(GlucoseMeasurement).where(
                 GlucoseMeasurement.id == measurement_id,
                 GlucoseMeasurement.user_id == owner_id,
+                GlucoseMeasurement.deleted_at.is_(None),
             ).with_for_update().execution_options(populate_existing=True)
         )
         if measurement is None:
@@ -173,3 +176,31 @@ async def edit_measurement(
         ))
         result = GlucoseMeasurementResponse.model_validate(measurement)
     return result
+
+
+async def delete_measurement(
+    session: AsyncSession, claims: AccessClaims, measurement_id: UUID,
+    deletion: GlucoseMeasurementDelete, *, required_version: str, environment: Environment,
+) -> None:
+    async with session.begin():
+        owner_id = await _authorized_owner(session, claims, required_version, environment)
+        measurement = await session.scalar(
+            select(GlucoseMeasurement).where(
+                GlucoseMeasurement.id == measurement_id,
+                GlucoseMeasurement.user_id == owner_id,
+                GlucoseMeasurement.deleted_at.is_(None),
+            ).with_for_update().execution_options(populate_existing=True)
+        )
+        if measurement is None:
+            raise MeasurementNotFound
+        if measurement.version != deletion.expected_version:
+            raise StaleMeasurement
+
+        now = await session.scalar(select(func.clock_timestamp()))
+        measurement.deleted_at = now
+        measurement.purge_after = now + timedelta(days=30)
+        session.add(AuditEvent(
+            user_id=owner_id, session_id=claims.session_id, occurred_at=now,
+            event_type="glucose_measurement_deleted", outcome="success",
+            event_metadata={"measurement_id": str(measurement.id)},
+        ))

@@ -127,3 +127,16 @@ class GlucoseHistoryQuery(BaseModel):
 class GlucoseHistoryResponse(BaseModel):
     items: list[GlucoseMeasurementSummary]
     next_offset: int | None
+
+
+class GlucoseMeasurementDelete(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    confirm: StrictBool
+    expected_version: Annotated[int, Field(strict=True, ge=1, le=2_147_483_647)]
+
+    @model_validator(mode="after")
+    def require_confirmation(self):
+        if not self.confirm:
+            raise ValueError("Explicit confirmation is required")
+        return self

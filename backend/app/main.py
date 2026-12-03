@@ -66,7 +66,7 @@ def create_app(settings: RegistrationSettings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=sorted(settings.allowed_origins),
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PATCH"] if login_enabled else (
+        allow_methods=["GET", "POST", "PATCH", "DELETE"] if login_enabled else (
             ["GET", "POST"] if registration_enabled else ["GET"]
         ),
         allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],

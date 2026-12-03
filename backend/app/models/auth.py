@@ -858,7 +858,9 @@ class AuditEvent(Base):
                 'password_recovery_completed',
                 'account_suspended',
                 'account_disabled',
-                'glucose_measurement_created'
+                'glucose_measurement_created',
+                'glucose_measurement_deleted',
+                'glucose_measurement_purged'
             )
             """,
             name="ck_audit_event_type",

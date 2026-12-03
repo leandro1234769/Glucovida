@@ -27,6 +27,13 @@ class GlucoseMeasurement(Base):
             name="glucose_recording_window",
         ),
         CheckConstraint("version >= 1", name="glucose_version"),
+        CheckConstraint(
+            "(deleted_at IS NULL AND purge_after IS NULL) OR "
+            "(deleted_at IS NOT NULL AND purge_after IS NOT NULL "
+            "AND purge_after = deleted_at + INTERVAL '720 hours')",
+            name="glucose_deletion_retention",
+        ),
+        Index("ix_glucose_measurements_purge_after", "purge_after", postgresql_where=text("purge_after IS NOT NULL")),
         Index("ix_glucose_measurements_user_measured_at", "user_id", "measured_at"),
         {"schema": "glucovida"},
     )
@@ -43,6 +50,8 @@ class GlucoseMeasurement(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     version: Mapped[int] = mapped_column(server_default=text("1"))
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    purge_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class GlucoseMeasurementEdit(Base):
