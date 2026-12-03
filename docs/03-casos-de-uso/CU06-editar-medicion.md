@@ -180,3 +180,23 @@ La fecha y hora de la medición representan cuándo se tomó la medición. No de
 13. Una medición eliminada no puede editarse desde la interfaz ordinaria.
 14. Un error de persistencia o auditoría no produce una confirmación falsa de éxito.
 15. Los cambios guardados se reflejan correctamente al volver a consultar el historial.
+
+## Contrato HTTP en desarrollo y pruebas
+
+`PATCH /api/v1/glucose/measurements/{measurement_id}` exige sesión Bearer
+vigente, titularidad, autorización de salud y CSRF. El detalle de CU05
+devuelve `version` y `updated_at`. Enviía esa versión como
+`expected_version` junto con al menos un campo editable.
+
+- La solicitud puede cambiar `value`, `unit`, `measured_at`, `context` y
+  `notes`. Enviar `null` permite borrar el contexto o las notas. El servidor
+  aplica las validaciones de CU04 al resultado y mantiene la ventana de
+  medición original respecto de la fecha de creación.
+- Un cambio real devuelve `200` con la versión incrementada y
+  `updated_at` actualizado. Reenviar valores idénticos devuelve el
+  registro vigente sin crear otra versión ni un evento.
+- Una versión desactualizada devuelve `409`. Un identificador inexistente
+  o ajeno devuelve el mismo `404`.
+- La medición y su historial de edición se guardan en una transacción.
+  La auditoría registra el titular, la fecha y los valores anteriores y nuevos
+  de los campos modificados. Su tabla no se expone en la API ordinaria.

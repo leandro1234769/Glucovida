@@ -12,12 +12,14 @@ from app.api.login import require_access_session
 from app.application.auth.consent import HealthDataAuthorizationRequired
 from app.application.auth.session_activity import SessionExpired
 from app.application.glucose.measurements import (
-    DuplicateMeasurement, MeasurementTimeInvalid, get_measurement, list_measurements, record_measurement,
+    DuplicateMeasurement, MeasurementNotFound, MeasurementTimeInvalid, StaleMeasurement,
+    edit_measurement, get_measurement, list_measurements, record_measurement,
 )
 from app.database.session import get_db
 from app.infrastructure.security.access_tokens import AccessClaims
 from app.schemas.glucose import (
     GlucoseHistoryQuery, GlucoseHistoryResponse, GlucoseMeasurementInput, GlucoseMeasurementResponse,
+    GlucoseMeasurementUpdate,
 )
 
 
@@ -104,3 +106,36 @@ async def get_measurement_detail(
         raise HTTPException(404, "Measurement not found", headers={"Cache-Control": "no-store"})
     response.headers["Cache-Control"] = "no-store"
     return measurement
+
+
+@router.patch(
+    "/measurements/{measurement_id}", response_model=GlucoseMeasurementResponse,
+    dependencies=[Depends(require_csrf)],
+)
+async def patch_measurement(
+    request: Request, response: Response, measurement_id: UUID,
+    claims: Annotated[AccessClaims, Depends(require_access_session)],
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> GlucoseMeasurementResponse:
+    data = await read_payload(request, GlucoseMeasurementUpdate)
+    try:
+        result = await edit_measurement(
+            session, claims, measurement_id, data,
+            required_version=request.app.state.health_data_version,
+            environment=request.app.state.health_data_environment,
+        )
+    except HealthDataAuthorizationRequired:
+        raise HTTPException(403, "Health data authorization required") from None
+    except SessionExpired:
+        raise HTTPException(401, "Invalid or expired session") from None
+    except MeasurementNotFound:
+        raise HTTPException(404, "Measurement not found", headers={"Cache-Control": "no-store"}) from None
+    except StaleMeasurement:
+        raise HTTPException(409, "Reload the measurement before editing") from None
+    except (MeasurementTimeInvalid, ValidationError):
+        raise HTTPException(400, "Invalid measurement value, unit or time") from None
+    except SQLAlchemyError:
+        raise HTTPException(503, "Could not update measurement") from None
+
+    response.headers["Cache-Control"] = "no-store"
+    return result

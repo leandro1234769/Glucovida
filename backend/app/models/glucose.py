@@ -2,7 +2,8 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Numeric, String, Uuid, func
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Numeric, String, Uuid, func, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base
@@ -25,6 +26,7 @@ class GlucoseMeasurement(Base):
             "measured_at <= created_at AND measured_at >= created_at - INTERVAL '8760 hours'",
             name="glucose_recording_window",
         ),
+        CheckConstraint("version >= 1", name="glucose_version"),
         Index("ix_glucose_measurements_user_measured_at", "user_id", "measured_at"),
         {"schema": "glucovida"},
     )
@@ -40,3 +42,22 @@ class GlucoseMeasurement(Base):
     notes: Mapped[str | None] = mapped_column(String(500))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    version: Mapped[int] = mapped_column(server_default=text("1"))
+
+
+class GlucoseMeasurementEdit(Base):
+    __tablename__ = "glucose_measurement_edits"
+    __table_args__ = (
+        Index("ix_glucose_measurement_edits_measurement_id", "measurement_id"),
+        {"schema": "glucovida"},
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    measurement_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("glucovida.glucose_measurements.id", ondelete="CASCADE")
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("glucovida.users.id", ondelete="CASCADE")
+    )
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    changes: Mapped[dict] = mapped_column(JSONB)

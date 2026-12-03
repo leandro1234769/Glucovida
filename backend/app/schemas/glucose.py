@@ -4,7 +4,7 @@ from re import fullmatch
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, AwareDatetime, BeforeValidator, BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import AfterValidator, AwareDatetime, BeforeValidator, BaseModel, ConfigDict, Field, StrictBool
 from pydantic import model_validator
 
 GlucoseUnit = Literal["mg/dL", "mmol/L"]
@@ -34,37 +34,60 @@ MeasurementTimestamp = Annotated[
 ]
 
 
-class GlucoseMeasurementInput(BaseModel):
+def require_numeric(value):
+    if type(value) not in (int, float, Decimal):
+        raise ValueError("Glucose value must be numeric")
+    return value
+
+
+def normalize_notes(value: str) -> str | None:
+    if "\x00" in value:
+        raise ValueError("Notes cannot contain null characters")
+    return value.strip() or None
+
+
+GlucoseValue = Annotated[
+    Decimal, Field(allow_inf_nan=False, decimal_places=2), BeforeValidator(require_numeric),
+]
+GlucoseNotes = Annotated[str, Field(max_length=500), AfterValidator(normalize_notes)]
+
+
+class GlucoseMeasurementFields(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    value: Annotated[Decimal, Field(allow_inf_nan=False, decimal_places=2)]
+    value: GlucoseValue
     unit: GlucoseUnit
     measured_at: MeasurementTimestamp
     context: GlucoseContext | None = None
-    notes: Annotated[str, Field(max_length=500)] | None = None
-    confirm_duplicate: StrictBool = False
-
-    @field_validator("value", mode="before")
-    @classmethod
-    def require_numeric(cls, value):
-        if type(value) not in (int, float, Decimal):
-            raise ValueError("Glucose value must be numeric")
-        return value
-
-    @field_validator("notes")
-    @classmethod
-    def normalize_notes(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        if "\x00" in value:
-            raise ValueError("Notes cannot contain null characters")
-        return value.strip() or None
+    notes: GlucoseNotes | None = None
 
     @model_validator(mode="after")
     def require_supported_range(self):
         minimum, maximum = _RANGES[self.unit]
         if not minimum <= self.value <= maximum:
             raise ValueError("Glucose value is outside the supported range for the unit")
+        return self
+
+
+class GlucoseMeasurementInput(GlucoseMeasurementFields):
+    confirm_duplicate: StrictBool = False
+
+
+class GlucoseMeasurementUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    expected_version: Annotated[int, Field(strict=True, ge=1, le=2_147_483_647)]
+    value: GlucoseValue | None = None
+    unit: GlucoseUnit | None = None
+    measured_at: MeasurementTimestamp | None = None
+    context: GlucoseContext | None = None
+    notes: GlucoseNotes | None = None
+
+    @model_validator(mode="after")
+    def require_editable_fields(self):
+        fields = self.model_fields_set - {"expected_version"}
+        if not fields or any(getattr(self, name) is None for name in fields & {"value", "unit", "measured_at"}):
+            raise ValueError("Provide editable fields; value, unit and timestamp cannot be null")
         return self
 
 
@@ -81,6 +104,8 @@ class GlucoseMeasurementSummary(BaseModel):
 class GlucoseMeasurementResponse(GlucoseMeasurementSummary):
     notes: str | None
     created_at: Annotated[AwareDatetime, AfterValidator(normalize_timestamp)]
+    updated_at: Annotated[AwareDatetime, AfterValidator(normalize_timestamp)] | None
+    version: int
 
 
 class GlucoseHistoryQuery(BaseModel):

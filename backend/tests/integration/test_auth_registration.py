@@ -915,7 +915,8 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
     from httpx import ASGITransport, AsyncClient
 
     from app.main import create_app
-    from app.models import GlucoseMeasurement
+    from app.models import GlucoseMeasurement, GlucoseMeasurementEdit
+    from sqlalchemy import event
     from app.registration_settings import RegistrationSettings
 
     engine, register, runner, _, sessions = database
@@ -1030,6 +1031,52 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
             absent = await http.get(f"{url}/{uuid4()}", headers=two)
             assert foreign.status_code == absent.status_code == 404
             assert foreign.json() == absent.json()
+            edit_url = f"{url}/{primary_id}"
+            edit = {"expected_version": 1, "value": 124.5, "notes": None}
+            assert detail.json()["version"] == 1 and detail.json()["updated_at"] is None
+            assert (await http.patch(edit_url, json=edit, headers=two)).status_code == 404
+            assert (await http.patch(edit_url, json=edit, headers={
+                "Authorization": one["Authorization"], "Origin": origin,
+            })).status_code == 403
+            for invalid in (
+                {"expected_version": "1", "value": 123}, {"expected_version": 1},
+                {"expected_version": 1, "value": None}, {"expected_version": 1, "unit": "mmol/L"},
+                {"expected_version": 1, "user_id": str(other.user_id)},
+                {"expected_version": 1, "measured_at": (measured + timedelta(days=1)).isoformat()},
+            ):
+                assert (await http.patch(edit_url, json=invalid, headers=one)).status_code == 400
+
+            def fail_audit(*args):
+                raise IntegrityError("simulated audit failure", None, RuntimeError("audit unavailable"))
+
+            event.listen(GlucoseMeasurementEdit, "before_insert", fail_audit)
+            try:
+                unavailable = await http.patch(edit_url, json=edit, headers=one)
+                assert unavailable.status_code == 503
+            finally:
+                event.remove(GlucoseMeasurementEdit, "before_insert", fail_audit)
+
+            assert (await http.get(edit_url, headers=one)).json() == first.json()
+            attempts = await asyncio.gather(
+                http.patch(edit_url, json=edit, headers=one),
+                http.patch(edit_url, json={**edit, "value": 125.5}, headers=one),
+            )
+            assert sorted(result.status_code for result in attempts) == [200, 409]
+            edited = next(result.json() for result in attempts if result.status_code == 200)
+            assert edited["version"] == 2 and edited["id"] == primary_id
+            assert edited["created_at"] == first.json()["created_at"]
+            assert edited["updated_at"] is not None and edited["notes"] is None
+            with engine.connect() as connection:
+                entry = connection.execute(select(GlucoseMeasurementEdit.__table__).where(
+                    GlucoseMeasurementEdit.user_id == owner.user_id,
+                )).one()
+                assert str(entry.measurement_id) == primary_id
+                assert entry.changes == {
+                    "value": {"before": "123.45", "after": edited["value"]},
+                    "notes": {"before": "Sintetica", "after": None},
+                }
+            assert (await http.get(edit_url, headers=one)).json() == edited
+
 
 
             async with sessions() as db:
@@ -1040,6 +1087,7 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
             assert (await http.post(url, json=data, headers=two)).status_code == 403
             assert (await http.get(url, headers=two)).status_code == 403
             assert (await http.get(f"{url}/{other_id}", headers=two)).status_code == 403
+            assert (await http.patch(f"{url}/{other_id}", json=edit, headers=two)).status_code == 403
 
             with engine.begin() as connection:
                 connection.execute(update(AuthSession).where(AuthSession.id == session_ids[0]).values(
@@ -1056,5 +1104,6 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
             assert (await http.post(url, json=data, headers=one)).status_code == 401
             assert (await http.get(url, headers=one)).status_code == 401
             assert (await http.get(f"{url}/{primary_id}", headers=one)).status_code == 401
+            assert (await http.patch(edit_url, json=edit, headers=one)).status_code == 401
 
     runner.run(run())
