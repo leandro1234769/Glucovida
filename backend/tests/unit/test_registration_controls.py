@@ -63,6 +63,10 @@ def test_smtp_sends_verification_token_in_fragment_and_maps_delivery_errors(monk
     assert email_change_message["To"] == "new@example.com"
     assert "#token=verification-secret&purpose=email-change" in email_change_message.get_content()
 
+    asyncio.run(sender.send("ana@example.com", SecretStr("reset-secret"), password_recovery=True))
+    recovery_message = client.send_message.call_args.args[0]
+    assert "#token=reset-secret&purpose=password-recovery" in recovery_message.get_content()
+
     client.send_message.side_effect = smtplib.SMTPException("transport error")
     with pytest.raises(VerificationDeliveryError):
         asyncio.run(sender.send("ana@example.com", SecretStr("verification-secret")))

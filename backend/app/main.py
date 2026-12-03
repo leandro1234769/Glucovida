@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.api.csrf import create_csrf_router
 from app.api.login import create_login_router
+from app.api.password_recovery import router as recovery_router
 from app.api.profile import router as profile_router
 from app.api.registration import create_registration_router
 from app.database.session import create_database_engine
@@ -74,4 +75,5 @@ def create_app(settings: RegistrationSettings | None = None) -> FastAPI:
     if login_enabled:
         app.include_router(create_login_router())
         app.include_router(profile_router)
+        app.include_router(recovery_router)
     return app

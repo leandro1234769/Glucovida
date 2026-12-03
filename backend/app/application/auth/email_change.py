@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.application.auth.password_change import InvalidCurrentPassword, revoke_recovery_tokens
 from app.application.auth.session_activity import lock_active_account
 from app.infrastructure.security.access_tokens import AccessClaims
 from app.models import PendingEmailChange, User
@@ -22,10 +23,6 @@ class EmailUnavailable(Exception):
 
 class InvalidEmailChange(Exception):
     """The verification token cannot be used."""
-
-
-class InvalidCurrentPassword(Exception):
-    """The supplied password cannot authorize the change."""
 
 
 async def request_email_change(
@@ -77,6 +74,7 @@ async def confirm_email_change(session: AsyncSession, claims: AccessClaims, toke
             user.email_verified_at = now
             user.updated_at = now
             await session.delete(pending)
+            await revoke_recovery_tokens(session, user.id, now)
     except IntegrityError as error:
         original = error.orig
         if isinstance(original, UniqueViolation) and original.diag.constraint_name == "uq_users_email":

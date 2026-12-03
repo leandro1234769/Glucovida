@@ -19,7 +19,7 @@ from app.application.auth import consent, login, registration
 from app.application.auth.registration_workflow import RegistrationContext, RegistrationWorkflow
 from app.infrastructure.redis.registration_limits import RateLimit, RegistrationRateLimiter
 from app.infrastructure.security.csrf import CsrfProtection, CsrfRejected
-from app.models import AuditEvent, AuthRefreshToken, AuthSession, ConsentEvidence, EmailVerificationToken, PendingEmailChange, User
+from app.models import AuditEvent, AuthRefreshToken, AuthSession, ConsentEvidence, EmailVerificationToken, PasswordRecoveryToken, PendingEmailChange, User
 from app.schemas.auth import ConsentVersions, LoginInput, RegistrationInput
 
 
@@ -810,7 +810,96 @@ def test_http_login_refresh_reuse_and_inactivity(database, emails, tmp_path):
                         AuditEvent.user_id == user.user_id, AuditEvent.event_type == "password_changed",
                     )) == "success"
                 assert (await login_with_password(PASSWORD)).status_code == 401
-                assert (await login_with_password(new_password)).status_code == 200
+                prior = await login_with_password(new_password)
+                assert prior.status_code == 200
+
+                recovery_url = "/api/v1/auth/password-recovery"
+                unknown = f"{uuid4()}@example.com"
+                unknown_key = hmac.digest(rate_key.encode(), unknown.encode(), "sha256").hex()
+                refresh_keys.extend((
+                    f"rl:{{recovery}}:ip-hour:{ip}", f"rl:{{recovery}}:ip-burst:{ip}",
+                    f"rl:{{recovery}}:account:{unknown_key}", f"rl:{{recovery}}:account:{changed_key}",
+                    f"rl:{{recovery}}:confirm:{ip}",
+                ))
+                recovery_headers = {"Origin": origin, "X-CSRF-Token": prior.headers["X-CSRF-Token"]}
+                sender.reset_mock()
+                assert (await http.post(recovery_url, json={"email": unknown})).status_code == 403
+                generic = await http.post(recovery_url, json={"email": unknown}, headers=recovery_headers)
+                assert generic.status_code == 202 and not sender.send.called
+                raw_tokens = []
+                for issuance in range(3):
+                    issued = await http.post(recovery_url, json={"email": changed_address.upper()},
+                                             headers=recovery_headers)
+                    assert issued.status_code == 202 and issued.json() == generic.json()
+                    recipient, recovery_secret = sender.send.call_args.args
+                    assert recipient == changed_address
+                    assert sender.send.call_args.kwargs == {"password_recovery": True}
+                    raw_tokens.append(recovery_secret.get_secret_value())
+                    if issuance == 1:
+                        with engine.begin() as connection:
+                            connection.execute(update(PasswordRecoveryToken).where(
+                                PasswordRecoveryToken.token_hash == sha256(raw_tokens[-1].encode()).digest(),
+                            ).values(
+                                issued_at=text("now() - interval '31 minutes'"),
+                                expires_at=text("now() - interval '1 minute'"),
+                            ))
+                        expired = await http.post(f"{recovery_url}/confirm", json={
+                            "token": raw_tokens[-1], "new_password": "Would-be-password-654",
+                        }, headers=recovery_headers)
+                        assert expired.status_code == 401
+
+                suppressed = await http.post(recovery_url, json={"email": changed_address},
+                                             headers=recovery_headers)
+                assert suppressed.status_code == 202 and suppressed.json() == generic.json()
+                assert sender.send.await_count == 3
+                burst = await http.post(recovery_url, json={"email": unknown}, headers=recovery_headers)
+                assert burst.status_code == 429 and "Retry-After" in burst.headers
+
+                with engine.connect() as connection:
+                    recovery_tokens = connection.execute(select(PasswordRecoveryToken.__table__).where(
+                        PasswordRecoveryToken.user_id == user.user_id,
+                    ).order_by(PasswordRecoveryToken.issued_at)).all()
+                    assert {row.token_hash for row in recovery_tokens} == {
+                        sha256(raw.encode()).digest() for raw in raw_tokens
+                    }
+                    assert all(row.expires_at - row.issued_at == timedelta(minutes=30)
+                               for row in recovery_tokens)
+                    assert all(row.revoked_at is not None for row in recovery_tokens[:2])
+
+                confirmation_url = f"{recovery_url}/confirm"
+                final_password = "Recovered-password-456"
+                data = {"token": raw_tokens[-1], "new_password": final_password}
+                assert (await http.post(confirmation_url, json=data)).status_code == 403
+                assert (await http.post(confirmation_url, json={
+                    **data, "token": raw_tokens[0],
+                }, headers=recovery_headers)).status_code == 401
+                assert (await http.post(confirmation_url, json={
+                    **data, "new_password": "short",
+                }, headers=recovery_headers)).status_code == 400
+                confirmed = await http.post(confirmation_url, json=data, headers=recovery_headers)
+                assert confirmed.status_code == 204
+                assert all("Max-Age=0" in cookie for cookie in confirmed.headers.get_list("set-cookie"))
+                fresh = await http.get("/api/v1/auth/csrf", headers={"Origin": origin})
+                assert (await http.post(confirmation_url, json=data, headers={
+                    "Origin": origin, "X-CSRF-Token": fresh.json()["csrf_token"],
+                })).status_code == 401
+                prior_jwt = prior.json()["access_token"]
+                assert (await http.get("/api/v1/me", headers={
+                    "Authorization": f"Bearer {prior_jwt}",
+                })).status_code == 401
+                with engine.connect() as connection:
+                    assert connection.scalar(select(AuthSession.revoke_reason).where(
+                        AuthSession.id == signer.decode(prior_jwt).session_id,
+                    )) == "password_recovery"
+                    assert connection.scalar(select(PasswordRecoveryToken.consumed_at).where(
+                        PasswordRecoveryToken.id == recovery_tokens[-1].id,
+                    )) is not None
+                    assert connection.scalar(select(AuditEvent.outcome).where(
+                        AuditEvent.user_id == user.user_id,
+                        AuditEvent.event_type == "password_recovery_completed",
+                    )) == "success"
+                assert (await login_with_password(new_password)).status_code == 401
+                assert (await login_with_password(final_password)).status_code == 200
 
             finally:
                 await redis.delete(*keys, *refresh_keys)

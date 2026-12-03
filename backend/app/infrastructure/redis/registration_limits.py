@@ -91,6 +91,21 @@ class RegistrationRateLimiter:
             await self._redis.set(f"rl:{{password}}:blocked:{user_id}", "1", ex=900)
             raise RegistrationRateLimited(900)
 
+    async def require_recovery_ip(self, client_ip: str) -> None:
+        address = self._normalize_address(client_ip)
+        await self._require_limits({
+            f"rl:{{recovery}}:ip-hour:{address}": RateLimit(20, 3600),
+            f"rl:{{recovery}}:ip-burst:{address}": RateLimit(5, 600),
+        })
+
+    async def require_recovery_account(self, email: str) -> None:
+        key = hmac.digest(self._key_secret, email.encode("utf-8"), "sha256").hex()
+        await self._require_limits({f"rl:{{recovery}}:account:{key}": RateLimit(3, 3600)})
+
+    async def require_recovery_confirmation(self, client_ip: str) -> None:
+        address = self._normalize_address(client_ip)
+        await self._require_limits({f"rl:{{recovery}}:confirm:{address}": RateLimit(10, 900)})
+
     async def _require_limits(self, limits: dict[str, RateLimit]) -> None:
         # WATCH ties the admission decision to the same counters written by EXEC.
         for _ in range(8):

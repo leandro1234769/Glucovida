@@ -13,10 +13,10 @@ from app.api.auth_requests import read_payload, request_context
 from app.api.login import clear_auth_cookies, require_access_session
 from app.api.registration import VerificationConfirmation
 from app.application.auth.email_change import (
-    EmailUnavailable, InvalidCurrentPassword, InvalidEmailChange,
+    EmailUnavailable, InvalidEmailChange,
     confirm_email_change, request_email_change,
 )
-from app.application.auth.password_change import change_password
+from app.application.auth.password_change import InvalidCurrentPassword, change_password
 from app.application.auth.session_activity import SessionExpired
 from app.database.session import get_db
 from app.infrastructure.email.verification import VerificationDeliveryError

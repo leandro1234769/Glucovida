@@ -31,9 +31,13 @@ class SmtpVerificationSender:
         self._tls_context = tls_context
         self._starttls = starttls
 
-    async def send(self, recipient: str, token: SecretStr, *, email_change: bool = False) -> None:
+    async def send(self, recipient: str, token: SecretStr, *, email_change: bool = False,
+        password_recovery: bool = False,
+    ) -> None:
         fragment = {"token": token.get_secret_value()}
-        if email_change:
+        if password_recovery:
+            fragment["purpose"] = "password-recovery"
+        elif email_change:
             fragment["purpose"] = "email-change"
         link = urlunsplit(self._page._replace(
             fragment=urlencode(fragment)
@@ -41,9 +45,12 @@ class SmtpVerificationSender:
         message = EmailMessage()
         message["Subject"] = ("Confirma tu nuevo correo en GlucoVida" if email_change
                               else "Verifica tu correo en GlucoVida")
+        if password_recovery:
+            message.replace_header("Subject", "Restablece tu contrasena en GlucoVida")
         message["From"] = self._sender
         message["To"] = recipient
-        message.set_content(f"Abre este enlace para verificar tu correo de GlucoVida:\n\n{link}\n")
+        action = "restablecer tu contrasena" if password_recovery else "verificar tu correo"
+        message.set_content(f"Abre este enlace para {action} en GlucoVida:\n\n{link}\n")
         try:
             await asyncio.to_thread(self._send, message)
         except (OSError, smtplib.SMTPException):
