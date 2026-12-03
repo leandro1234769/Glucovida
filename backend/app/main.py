@@ -7,6 +7,7 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.api.csrf import create_csrf_router
+from app.api.glucose import router as glucose_router
 from app.api.login import create_login_router
 from app.api.password_recovery import router as recovery_router
 from app.api.profile import router as profile_router
@@ -41,6 +42,8 @@ def create_app(settings: RegistrationSettings | None = None) -> FastAPI:
                     app.state.registration_workflow = settings.registration_workflow(redis)
                 if login_enabled:
                     app.state.csrf = csrf
+                    app.state.health_data_version = settings.health_data_version
+                    app.state.health_data_environment = settings.environment
                     app.state.profile_verification_sender = settings.verification_sender()
                     app.state.profile_verification_ttl = timedelta(minutes=settings.verification_ttl_minutes)
                     app.state.profile_limits = RegistrationRateLimiter(
@@ -76,4 +79,5 @@ def create_app(settings: RegistrationSettings | None = None) -> FastAPI:
         app.include_router(create_login_router())
         app.include_router(profile_router)
         app.include_router(recovery_router)
+        app.include_router(glucose_router)
     return app

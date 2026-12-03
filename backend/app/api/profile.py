@@ -9,7 +9,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.auth_requests import read_payload, request_context
+from app.api.auth_requests import read_payload, request_context, require_csrf
 from app.api.login import clear_auth_cookies, require_access_session
 from app.api.registration import VerificationConfirmation
 from app.application.auth.email_change import (
@@ -22,7 +22,6 @@ from app.database.session import get_db
 from app.infrastructure.email.verification import VerificationDeliveryError
 from app.infrastructure.redis.registration_limits import RegistrationRateLimited
 from app.infrastructure.security.access_tokens import AccessClaims
-from app.infrastructure.security.csrf import CsrfRejected
 from app.models import User
 from app.schemas.auth import GivenNames, LoginInput, PasswordChangeInput, Surnames
 
@@ -54,14 +53,6 @@ class ProfileUpdate(BaseModel):
         return self
 
 
-def _require_csrf(request: Request) -> None:
-    context = request_context(request)
-    try:
-        request.app.state.csrf.require(context.origin, context.csrf_cookie, context.csrf_header)
-    except CsrfRejected:
-        raise HTTPException(403, "Invalid request origin or CSRF token") from None
-
-
 @router.get("/me", response_model=ProfileResponse)
 async def get_profile(
     response: Response,
@@ -79,7 +70,7 @@ async def get_profile(
     return ProfileResponse.model_validate(row)
 
 
-@router.patch("/me", response_model=ProfileResponse, dependencies=[Depends(_require_csrf)])
+@router.patch("/me", response_model=ProfileResponse, dependencies=[Depends(require_csrf)])
 async def update_profile(
     request: Request, response: Response,
     claims: Annotated[AccessClaims, Depends(require_access_session)],
@@ -124,7 +115,7 @@ def _email_change_errors():
         raise HTTPException(503, "Email change temporarily unavailable") from None
 
 
-@router.post("/me/email-change", status_code=202, dependencies=[Depends(_require_csrf)])
+@router.post("/me/email-change", status_code=202, dependencies=[Depends(require_csrf)])
 async def start_email_change(
     request: Request, claims: Annotated[AccessClaims, Depends(require_access_session)],
     session: Annotated[AsyncSession, Depends(get_db)],
@@ -140,7 +131,7 @@ async def start_email_change(
     return Response(status_code=202, headers={"Cache-Control": "no-store"})
 
 
-@router.post("/me/email-change/confirm", status_code=204, dependencies=[Depends(_require_csrf)])
+@router.post("/me/email-change/confirm", status_code=204, dependencies=[Depends(require_csrf)])
 async def finish_email_change(
     request: Request, claims: Annotated[AccessClaims, Depends(require_access_session)],
     session: Annotated[AsyncSession, Depends(get_db)],
@@ -152,7 +143,7 @@ async def finish_email_change(
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
-@router.patch("/me/password", status_code=204, dependencies=[Depends(_require_csrf)])
+@router.patch("/me/password", status_code=204, dependencies=[Depends(require_csrf)])
 async def update_password(
     request: Request, claims: Annotated[AccessClaims, Depends(require_access_session)],
     session: Annotated[AsyncSession, Depends(get_db)],

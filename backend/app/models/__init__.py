@@ -13,7 +13,10 @@ from app.models.consent_evidence import ConsentEvidence
 
 from app.models.email_change import PendingEmailChange
 
+from app.models.glucose import GlucoseMeasurement
+
 __all__ = [
+    "GlucoseMeasurement",
     "PendingEmailChange",
     "ConsentEvidence",
     "RegistrationConsent",

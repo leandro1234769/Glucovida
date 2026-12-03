@@ -230,3 +230,29 @@ El usuario selecciona la opción **«Registrar medición»** desde el panel prin
 6. El sistema informa correctamente cuando la operación falla.
 7. Un usuario no puede consultar ni modificar mediciones de otra cuenta mediante acceso directo a un identificador.
 8. El sistema no presenta el resultado de la validación numérica como diagnóstico médico.
+
+
+## 16. Contrato del backend para desarrollo y pruebas
+
+`POST /api/v1/glucose/measurements` requiere Bearer vigente, origen permitido,
+CSRF y autorización de salud para la versión vigente. El backend obtiene el
+propietario de la sesión y rechaza identificadores enviados en el cuerpo.
+
+- `value` debe ser un número JSON con un máximo de dos decimales.
+  Los límites técnicos iniciales son 20–600 mg/dL y 1,1–33,3 mmol/L,
+  inclusive. Se conservan el número y la unidad ingresados. La respuesta
+  representa el decimal como cadena para preservar la precisión.
+- `measured_at` debe incluir fecha, hora con segundos y un desplazamiento UTC
+  explícito o `Z`. El servidor guarda el instante y admite como máximo 365 días
+  retroactivos. Rechaza mediciones futuras. `created_at` se asigna por separado.
+- `context` admite `fasting`, `before_meal`, `after_meal` y `other`.
+  Tanto el contexto como `notes` son opcionales. Las notas admiten 500 caracteres.
+- Una coincidencia de propietario, valor, unidad y momento devuelve `409`.
+  Tras confirmarlo en la interfaz, se reenvía la medición con
+  `confirm_duplicate: true`. El alta confirmada devuelve `201` y queda
+  auditada sin registrar el valor, el contexto ni las notas en auditoría.
+
+Los límites numéricos se inspiran en rangos de lectura de equipos, como
+criterio técnico inicial para este MVP. No clasifican la salud del usuario.
+[Referencia mg/dL](https://support.onetouch.com/s/article/OT-Verio-Technical-Specifications?language=en_US)
+· [Referencia mmol/L](https://support.onetouch.com/s/article/OT-Verio-Flex-Technical-Specifications-canada)

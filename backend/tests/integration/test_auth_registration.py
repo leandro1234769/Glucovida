@@ -905,3 +905,122 @@ def test_http_login_refresh_reuse_and_inactivity(database, emails, tmp_path):
                 await redis.delete(*keys, *refresh_keys)
 
     runner.run(run())
+
+
+def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(database, emails, tmp_path):
+    from datetime import datetime, timezone
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from httpx import ASGITransport, AsyncClient
+
+    from app.main import create_app
+    from app.models import GlucoseMeasurement
+    from app.registration_settings import RegistrationSettings
+
+    engine, register, runner, _, sessions = database
+    owner = register(registration_input(emails[0], authorized=True))
+    other = register(registration_input(emails[1], authorized=True))
+    with engine.begin() as connection:
+        connection.execute(update(User).where(User.id.in_([owner.user_id, other.user_id])).values(
+            account_status="active", email_verified_at=text("now()"),
+        ))
+
+    key_path = tmp_path / "glucose-jwt.pem"
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    key_path.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ))
+    origin = "https://app.example.com"
+    app = create_app(RegistrationSettings(
+        _env_file=None, environment="test", public_registration_enabled=False,
+        DATABASE_URL=engine.url.render_as_string(hide_password=False),
+        allowed_origins={origin}, csrf_key="c" * 32, rate_limit_key="r" * 32,
+        redis_url="redis://127.0.0.1:16379/15", jwt_private_key_file=key_path,
+        smtp_host="localhost", smtp_sender="no-reply@example.com",
+        verification_page="https://app.example.com/verify", **VERSIONS.model_dump(),
+        verification_ttl_minutes=30, registration_ip_requests=5, registration_ip_window_seconds=60,
+        registration_email_requests=2, registration_email_window_seconds=900,
+    ))
+
+    async def run():
+        async with (
+            app.router.lifespan_context(app),
+            AsyncClient(
+                transport=ASGITransport(app=app, client=("192.0.2.7", 3000)),
+                base_url="https://api.example.com",
+            ) as http,
+        ):
+            session_ids = []
+            tokens = []
+            for email in emails:
+                async with sessions() as db:
+                    result = await login.login_user(db, LoginInput(email=email, password=PASSWORD))
+                session_ids.append(result.session_id)
+                tokens.append(app.state.access_token_signer.issue(result))
+
+            csrf = await http.get("/api/v1/auth/csrf", headers={"Origin": origin})
+            csrf_headers = {"Origin": origin, "X-CSRF-Token": csrf.json()["csrf_token"]}
+            one = {**csrf_headers, "Authorization": f"Bearer {tokens[0]}"}
+            two = {**csrf_headers, "Authorization": f"Bearer {tokens[1]}"}
+            url = "/api/v1/glucose/measurements"
+            measured = datetime.now(timezone.utc) - timedelta(hours=1)
+            data = {"value": 123.45, "unit": "mg/dL", "measured_at": measured.isoformat(),
+                    "context": "fasting", "notes": "Sintetica"}
+            assert (await http.post(url, json=data, headers=csrf_headers)).status_code == 401
+            assert (await http.post(url, json=data, headers={
+                "Authorization": one["Authorization"], "Origin": origin,
+            })).status_code == 403
+            assert (await http.post(url, json=data, headers={**one, "X-CSRF-Token": "x"})).status_code == 403
+            for invalid in (
+                {"value": 0}, {"value": True}, {"value": "123"}, {"value": 600.01},
+                {"value": 1.09, "unit": "mmol/L"}, {"value": 123.456}, {"unit": "invalid"},
+                {"context": "invalid"}, {"notes": "x" * 501},
+                {"measured_at": "2026-01-01T09:00:00"}, {"measured_at": "2026-02-31T09:00:00Z"},
+                {"measured_at": (measured + timedelta(days=1)).isoformat()},
+                {"measured_at": (measured - timedelta(days=366)).isoformat()},
+                {"user_id": str(other.user_id)}, {"confirm_duplicate": "true"},
+            ):
+                denied = await http.post(url, json={**data, **invalid}, headers=one)
+                assert denied.status_code == 400, denied.text
+
+            first = await http.post(url, json=data, headers=one)
+            assert first.status_code == 201, first.text
+            assert first.headers["cache-control"] == "no-store"
+            assert first.json()["value"] == "123.45" and first.json()["unit"] == "mg/dL"
+            assert "user_id" not in first.json()
+            assert datetime.fromisoformat(first.json()["measured_at"]) == measured
+            assert datetime.fromisoformat(first.json()["created_at"]) > measured
+            assert (await http.post(url, json=data, headers=one)).status_code == 409
+            assert (await http.post(url, json={**data, "confirm_duplicate": True}, headers=one)).status_code == 201
+
+            separate = await http.post(url, json=data, headers=two)
+            assert separate.status_code == 201
+            omitted = await http.post(url, json={
+                "value": 1.1, "unit": "mmol/L", "measured_at": measured.isoformat(),
+            }, headers=two)
+            assert omitted.status_code == 201 and omitted.json()["context"] is None
+
+            async with sessions() as db:
+                await consent.update_account_consent(
+                    db, other.user_id, registration_input(emails[1], authorized=False).consent,
+                    current_versions=VERSIONS, environment="test",
+                )
+            assert (await http.post(url, json=data, headers=two)).status_code == 403
+
+            with engine.begin() as connection:
+                connection.execute(update(AuthSession).where(AuthSession.id == session_ids[0]).values(
+                    revoked_at=text("now()"), revoke_reason="logout",
+                ))
+                owners = connection.scalars(select(GlucoseMeasurement.user_id)).all()
+                assert owners.count(owner.user_id) == owners.count(other.user_id) == 2
+                audit = connection.execute(select(AuditEvent.__table__).where(
+                    AuditEvent.event_type == "glucose_measurement_created",
+                    AuditEvent.user_id.in_([owner.user_id, other.user_id]),
+                )).all()
+                assert len(audit) == 4
+                assert all(not row.metadata for row in audit)
+            assert (await http.post(url, json=data, headers=one)).status_code == 401
+
+    runner.run(run())

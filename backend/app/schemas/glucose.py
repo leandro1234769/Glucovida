@@ -1,0 +1,79 @@
+from datetime import datetime, timezone
+from decimal import Decimal
+from re import fullmatch
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import model_validator
+
+GlucoseUnit = Literal["mg/dL", "mmol/L"]
+GlucoseContext = Literal["fasting", "before_meal", "after_meal", "other"]
+_RANGES = {
+    "mg/dL": (Decimal("20"), Decimal("600")),
+    "mmol/L": (Decimal("1.1"), Decimal("33.3")),
+}
+
+
+class GlucoseMeasurementInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    value: Annotated[Decimal, Field(allow_inf_nan=False, decimal_places=2)]
+    unit: GlucoseUnit
+    measured_at: AwareDatetime
+    context: GlucoseContext | None = None
+    notes: Annotated[str, Field(max_length=500)] | None = None
+    confirm_duplicate: StrictBool = False
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def require_numeric(cls, value):
+        if type(value) not in (int, float, Decimal):
+            raise ValueError("Glucose value must be numeric")
+        return value
+
+    @field_validator("measured_at", mode="before")
+    @classmethod
+    def require_timestamp(cls, value):
+        if not isinstance(value, str) or not fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})",
+            value,
+        ):
+            raise ValueError("Measurement date requires a time and UTC offset")
+        return value
+
+    @field_validator("measured_at")
+    @classmethod
+    def normalize_timestamp(cls, value: datetime) -> datetime:
+        try:
+            return value.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            raise ValueError("Measurement timestamp is outside the supported range") from None
+
+    @field_validator("notes")
+    @classmethod
+    def normalize_notes(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "\x00" in value:
+            raise ValueError("Notes cannot contain null characters")
+        return value.strip() or None
+
+    @model_validator(mode="after")
+    def require_supported_range(self):
+        minimum, maximum = _RANGES[self.unit]
+        if not minimum <= self.value <= maximum:
+            raise ValueError("Glucose value is outside the supported range for the unit")
+        return self
+
+
+class GlucoseMeasurementResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    value: Decimal
+    unit: GlucoseUnit
+    measured_at: datetime
+    context: GlucoseContext | None
+    notes: str | None
+    created_at: datetime

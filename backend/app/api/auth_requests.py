@@ -5,7 +5,7 @@ from fastapi import HTTPException, Request
 from pydantic import BaseModel, ValidationError
 
 from app.application.auth.registration_workflow import RegistrationContext
-from app.infrastructure.security.csrf import CSRF_COOKIE
+from app.infrastructure.security.csrf import CSRF_COOKIE, CsrfRejected
 
 
 _MAX_BODY_SIZE = 8192
@@ -40,3 +40,11 @@ def request_context(request: Request) -> RegistrationContext:
         address, request.headers.get("origin"), request.cookies.get(CSRF_COOKIE),
         request.headers.get("x-csrf-token"),
     )
+
+
+def require_csrf(request: Request) -> None:
+    context = request_context(request)
+    try:
+        request.app.state.csrf.require(context.origin, context.csrf_cookie, context.csrf_header)
+    except CsrfRejected:
+        raise HTTPException(403, "Invalid request origin or CSRF token") from None
