@@ -4,7 +4,7 @@ from re import fullmatch
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import AfterValidator, AwareDatetime, BeforeValidator, BaseModel, ConfigDict, Field, StrictBool, field_validator
 from pydantic import model_validator
 
 GlucoseUnit = Literal["mg/dL", "mmol/L"]
@@ -15,12 +15,31 @@ _RANGES = {
 }
 
 
+def require_timestamp(value):
+    if not isinstance(value, str) or not fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})",
+        value,
+    ):
+        raise ValueError("Measurement date requires a time and UTC offset")
+    return value
+
+def normalize_timestamp(value: datetime) -> datetime:
+    try:
+        return value.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise ValueError("Measurement timestamp is outside the supported range") from None
+
+MeasurementTimestamp = Annotated[
+    AwareDatetime, BeforeValidator(require_timestamp), AfterValidator(normalize_timestamp),
+]
+
+
 class GlucoseMeasurementInput(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     value: Annotated[Decimal, Field(allow_inf_nan=False, decimal_places=2)]
     unit: GlucoseUnit
-    measured_at: AwareDatetime
+    measured_at: MeasurementTimestamp
     context: GlucoseContext | None = None
     notes: Annotated[str, Field(max_length=500)] | None = None
     confirm_duplicate: StrictBool = False
@@ -31,24 +50,6 @@ class GlucoseMeasurementInput(BaseModel):
         if type(value) not in (int, float, Decimal):
             raise ValueError("Glucose value must be numeric")
         return value
-
-    @field_validator("measured_at", mode="before")
-    @classmethod
-    def require_timestamp(cls, value):
-        if not isinstance(value, str) or not fullmatch(
-            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})",
-            value,
-        ):
-            raise ValueError("Measurement date requires a time and UTC offset")
-        return value
-
-    @field_validator("measured_at")
-    @classmethod
-    def normalize_timestamp(cls, value: datetime) -> datetime:
-        try:
-            return value.astimezone(timezone.utc)
-        except (ValueError, OverflowError):
-            raise ValueError("Measurement timestamp is outside the supported range") from None
 
     @field_validator("notes")
     @classmethod
@@ -67,13 +68,37 @@ class GlucoseMeasurementInput(BaseModel):
         return self
 
 
-class GlucoseMeasurementResponse(BaseModel):
+class GlucoseMeasurementSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
     value: Decimal
     unit: GlucoseUnit
-    measured_at: datetime
+    measured_at: Annotated[AwareDatetime, AfterValidator(normalize_timestamp)]
     context: GlucoseContext | None
+
+
+class GlucoseMeasurementResponse(GlucoseMeasurementSummary):
     notes: str | None
-    created_at: datetime
+    created_at: Annotated[AwareDatetime, AfterValidator(normalize_timestamp)]
+
+
+class GlucoseHistoryQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    from_at: MeasurementTimestamp | None = None
+    to_at: MeasurementTimestamp | None = None
+    context: GlucoseContext | None = None
+    order: Literal["asc", "desc"] = "desc"
+    limit: Annotated[int, Field(ge=1, le=100)] = 25
+    offset: Annotated[int, Field(ge=0, le=2_147_483_647)] = 0
+
+    @model_validator(mode="after")
+    def validate_interval(self):
+        if self.from_at is not None and self.to_at is not None and self.from_at > self.to_at:
+            raise ValueError("from_at must be before or equal to to_at")
+        return self
+
+
+class GlucoseHistoryResponse(BaseModel):
+    items: list[GlucoseMeasurementSummary]
+    next_offset: int | None

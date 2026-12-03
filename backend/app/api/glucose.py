@@ -1,6 +1,9 @@
+from contextlib import contextmanager
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -9,11 +12,13 @@ from app.api.login import require_access_session
 from app.application.auth.consent import HealthDataAuthorizationRequired
 from app.application.auth.session_activity import SessionExpired
 from app.application.glucose.measurements import (
-    DuplicateMeasurement, MeasurementTimeInvalid, record_measurement,
+    DuplicateMeasurement, MeasurementTimeInvalid, get_measurement, list_measurements, record_measurement,
 )
 from app.database.session import get_db
 from app.infrastructure.security.access_tokens import AccessClaims
-from app.schemas.glucose import GlucoseMeasurementInput, GlucoseMeasurementResponse
+from app.schemas.glucose import (
+    GlucoseHistoryQuery, GlucoseHistoryResponse, GlucoseMeasurementInput, GlucoseMeasurementResponse,
+)
 
 
 router = APIRouter(prefix="/api/v1/glucose", tags=["glucose"])
@@ -47,3 +52,55 @@ async def create_measurement(
 
     response.headers["Cache-Control"] = "no-store"
     return result
+
+
+@contextmanager
+def _history_errors():
+    try:
+        yield
+    except HealthDataAuthorizationRequired:
+        raise HTTPException(403, "Health data authorization required") from None
+    except SessionExpired:
+        raise HTTPException(401, "Invalid or expired session") from None
+    except SQLAlchemyError:
+        raise HTTPException(503, "Could not retrieve measurements") from None
+
+
+@router.get("/measurements", response_model=GlucoseHistoryResponse)
+async def get_history(
+    request: Request, response: Response,
+    claims: Annotated[AccessClaims, Depends(require_access_session)],
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> GlucoseHistoryResponse:
+    try:
+        pairs = request.query_params.multi_items()
+        if len(pairs) != len(request.query_params):
+            raise ValueError("Duplicate query parameters")
+        filters = GlucoseHistoryQuery.model_validate(dict(pairs))
+    except (ValidationError, ValueError):
+        raise HTTPException(400, "Invalid history filters or date interval") from None
+
+    with _history_errors():
+        result = await list_measurements(
+            session, claims, filters, required_version=request.app.state.health_data_version,
+            environment=request.app.state.health_data_environment,
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return result
+
+
+@router.get("/measurements/{measurement_id}", response_model=GlucoseMeasurementResponse)
+async def get_measurement_detail(
+    request: Request, response: Response, measurement_id: UUID,
+    claims: Annotated[AccessClaims, Depends(require_access_session)],
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> GlucoseMeasurementResponse:
+    with _history_errors():
+        measurement = await get_measurement(
+            session, claims, measurement_id, required_version=request.app.state.health_data_version,
+            environment=request.app.state.health_data_environment,
+        )
+    if measurement is None:
+        raise HTTPException(404, "Measurement not found", headers={"Cache-Control": "no-store"})
+    response.headers["Cache-Control"] = "no-store"
+    return measurement

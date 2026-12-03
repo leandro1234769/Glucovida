@@ -1,4 +1,5 @@
 from datetime import timedelta
+from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,7 +9,10 @@ from app.application.auth.session_activity import lock_active_account
 from app.infrastructure.security.access_tokens import AccessClaims
 from app.legal.catalog import Environment
 from app.models import AuditEvent, GlucoseMeasurement
-from app.schemas.glucose import GlucoseMeasurementInput, GlucoseMeasurementResponse
+from app.schemas.glucose import (
+    GlucoseHistoryQuery, GlucoseHistoryResponse, GlucoseMeasurementInput,
+    GlucoseMeasurementResponse, GlucoseMeasurementSummary,
+)
 
 
 class MeasurementTimeInvalid(Exception):
@@ -25,10 +29,7 @@ async def record_measurement(
 ) -> GlucoseMeasurementResponse:
     async with session.begin():
         # Serialize creates and consent changes on the same account.
-        user = await lock_active_account(session, claims)
-        await require_health_data_authorization(
-            session, user.id, required_version=required_version, environment=environment,
-        )
+        owner_id = await _authorized_owner(session, claims, required_version, environment)
         now = await session.scalar(select(func.clock_timestamp()))
         if not now - timedelta(days=365) <= data.measured_at <= now:
             raise MeasurementTimeInvalid
@@ -36,7 +37,7 @@ async def record_measurement(
         if not data.confirm_duplicate:
             existing_id = await session.scalar(
                 select(GlucoseMeasurement.id).where(
-                    GlucoseMeasurement.user_id == user.id,
+                    GlucoseMeasurement.user_id == owner_id,
                     GlucoseMeasurement.measured_at == data.measured_at,
                     GlucoseMeasurement.unit == data.unit,
                     GlucoseMeasurement.value == data.value,
@@ -46,14 +47,67 @@ async def record_measurement(
                 raise DuplicateMeasurement
 
         measurement = GlucoseMeasurement(
-            user_id=user.id, value=data.value, unit=data.unit, measured_at=data.measured_at,
+            user_id=owner_id, value=data.value, unit=data.unit, measured_at=data.measured_at,
             context=data.context, notes=data.notes, created_at=now,
         )
         session.add(measurement)
         await session.flush()
         session.add(AuditEvent(
-            user_id=user.id, session_id=claims.session_id, occurred_at=now,
+            user_id=owner_id, session_id=claims.session_id, occurred_at=now,
             event_type="glucose_measurement_created", outcome="success",
         ))
         result = GlucoseMeasurementResponse.model_validate(measurement)
     return result
+
+
+async def _authorized_owner(
+    session: AsyncSession, claims: AccessClaims, required_version: str, environment: Environment,
+) -> UUID:
+    user = await lock_active_account(session, claims)
+    await require_health_data_authorization(
+        session, user.id, required_version=required_version, environment=environment,
+    )
+    return user.id
+
+
+async def list_measurements(
+    session: AsyncSession, claims: AccessClaims, filters: GlucoseHistoryQuery, *,
+    required_version: str, environment: Environment,
+) -> GlucoseHistoryResponse:
+    measurement = GlucoseMeasurement
+    async with session.begin():
+        owner_id = await _authorized_owner(session, claims, required_version, environment)
+        statement = select(
+            measurement.id, measurement.value, measurement.unit,
+            measurement.measured_at, measurement.context,
+        ).where(measurement.user_id == owner_id)
+        if filters.from_at is not None:
+            statement = statement.where(measurement.measured_at >= filters.from_at)
+        if filters.to_at is not None:
+            statement = statement.where(measurement.measured_at <= filters.to_at)
+        if filters.context is not None:
+            statement = statement.where(measurement.context == filters.context)
+        ordering = (
+            (measurement.measured_at.asc(), measurement.id.asc()) if filters.order == "asc"
+            else (measurement.measured_at.desc(), measurement.id.desc())
+        )
+        rows = (await session.execute(
+            statement.order_by(*ordering).offset(filters.offset).limit(filters.limit + 1)
+        )).mappings().all()
+        return GlucoseHistoryResponse(
+            items=[GlucoseMeasurementSummary.model_validate(row) for row in rows[:filters.limit]],
+            next_offset=filters.offset + filters.limit if len(rows) > filters.limit else None,
+        )
+
+
+async def get_measurement(
+    session: AsyncSession, claims: AccessClaims, measurement_id: UUID, *,
+    required_version: str, environment: Environment,
+) -> GlucoseMeasurementResponse | None:
+    async with session.begin():
+        owner_id = await _authorized_owner(session, claims, required_version, environment)
+        measurement = await session.scalar(select(GlucoseMeasurement).where(
+            GlucoseMeasurement.id == measurement_id,
+            GlucoseMeasurement.user_id == owner_id,
+        ))
+        return GlucoseMeasurementResponse.model_validate(measurement) if measurement is not None else None

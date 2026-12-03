@@ -985,6 +985,8 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
                 denied = await http.post(url, json={**data, **invalid}, headers=one)
                 assert denied.status_code == 400, denied.text
 
+            assert (await http.get(url)).status_code == 401
+            assert (await http.get(url, headers=one)).json() == {"items": [], "next_offset": None}
             first = await http.post(url, json=data, headers=one)
             assert first.status_code == 201, first.text
             assert first.headers["cache-control"] == "no-store"
@@ -998,9 +1000,37 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
             separate = await http.post(url, json=data, headers=two)
             assert separate.status_code == 201
             omitted = await http.post(url, json={
-                "value": 1.1, "unit": "mmol/L", "measured_at": measured.isoformat(),
+                "value": 1.1, "unit": "mmol/L", "measured_at": (measured - timedelta(minutes=15)).isoformat(),
             }, headers=two)
             assert omitted.status_code == 201 and omitted.json()["context"] is None
+            other_id = separate.json()["id"]
+            older_id = omitted.json()["id"]
+            history = await http.get(url, headers=two)
+            assert history.status_code == 200 and history.headers["cache-control"] == "no-store"
+            assert [item["id"] for item in history.json()["items"]] == [other_id, older_id]
+            assert all("notes" not in item and "user_id" not in item for item in history.json()["items"])
+            ascending = await http.get(url, params={"order": "asc", "limit": 1}, headers=two)
+            assert ascending.json()["items"][0]["id"] == older_id
+            assert ascending.json()["next_offset"] == 1
+            page = await http.get(url, params={"order": "asc", "limit": 1, "offset": 1}, headers=two)
+            assert page.json()["items"][0]["id"] == other_id and page.json()["next_offset"] is None
+            filtered = await http.get(url, params={
+                "from_at": measured.isoformat(), "to_at": measured.isoformat(), "context": "fasting",
+            }, headers=two)
+            assert [item["id"] for item in filtered.json()["items"]] == [other_id]
+            for invalid in ({"from_at": measured.isoformat(), "to_at": (measured - timedelta(days=1)).isoformat()},
+                            {"from_at": "bad-date"}, {"limit": 101}, {"context": "invalid"},
+                            {"user_id": str(owner.user_id)}):
+                assert (await http.get(url, params=invalid, headers=two)).status_code == 400
+            primary_id = first.json()["id"]
+            detail = await http.get(f"{url}/{primary_id}", headers=one)
+            assert detail.status_code == 200 and detail.headers["cache-control"] == "no-store"
+            assert detail.json() == first.json()
+            foreign = await http.get(f"{url}/{primary_id}", headers=two)
+            absent = await http.get(f"{url}/{uuid4()}", headers=two)
+            assert foreign.status_code == absent.status_code == 404
+            assert foreign.json() == absent.json()
+
 
             async with sessions() as db:
                 await consent.update_account_consent(
@@ -1008,6 +1038,8 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
                     current_versions=VERSIONS, environment="test",
                 )
             assert (await http.post(url, json=data, headers=two)).status_code == 403
+            assert (await http.get(url, headers=two)).status_code == 403
+            assert (await http.get(f"{url}/{other_id}", headers=two)).status_code == 403
 
             with engine.begin() as connection:
                 connection.execute(update(AuthSession).where(AuthSession.id == session_ids[0]).values(
@@ -1022,5 +1054,7 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
                 assert len(audit) == 4
                 assert all(not row.metadata for row in audit)
             assert (await http.post(url, json=data, headers=one)).status_code == 401
+            assert (await http.get(url, headers=one)).status_code == 401
+            assert (await http.get(f"{url}/{primary_id}", headers=one)).status_code == 401
 
     runner.run(run())

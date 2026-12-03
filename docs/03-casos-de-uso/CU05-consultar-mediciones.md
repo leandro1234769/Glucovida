@@ -203,3 +203,19 @@ Cuando el historial tenga muchos registros, se recomienda implementar paginació
 8. El sistema impide consultar mediciones pertenecientes a otras cuentas, incluso si se modifica manualmente el identificador enviado en la solicitud.
 9. La consulta no modifica los datos almacenados ni genera diagnósticos clínicos.
 10. Los errores de consulta se comunican sin revelar información sensible.
+
+## Contrato HTTP en desarrollo y pruebas
+
+- `GET /api/v1/glucose/measurements` devuelve el historial del titular.
+  Admite `from_at` y `to_at` inclusivos, con hora y desplazamiento UTC,
+  `context`, `order=desc|asc`, `limit` (1 a 100, 25 por defecto) y
+  `offset` (0 por defecto). El orden inicial es del más reciente al más
+  antiguo. El servidor desempata por identificador para mantener el orden.
+- La respuesta incluye `items` y `next_offset`. Una página vacía contiene
+  `items: []`; al final del historial, `next_offset` es `null`.
+- `GET /api/v1/glucose/measurements/{measurement_id}` devuelve también las
+  observaciones y la fecha de registro. Un identificador válido de otra
+  cuenta recibe la misma respuesta `404` que uno inexistente.
+- Ambas consultas requieren sesión Bearer vigente y autorización de salud.
+  Los filtros inválidos reciben `400`. Los valores se devuelven en su
+  unidad original. Las respuestas exitosas usan `Cache-Control: no-store`.
