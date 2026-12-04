@@ -1,8 +1,10 @@
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -80,4 +82,7 @@ def create_app(settings: RegistrationSettings | None = None) -> FastAPI:
         app.include_router(profile_router)
         app.include_router(recovery_router)
         app.include_router(glucose_router)
+        frontend = Path(__file__).resolve().parents[2] / "frontend"
+        if (frontend / "index.html").is_file():
+            app.mount("/glucose", StaticFiles(directory=frontend, html=True), name="glucose_frontend")
     return app

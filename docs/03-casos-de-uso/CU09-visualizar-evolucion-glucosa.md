@@ -207,5 +207,4 @@ titular, en orden ascendente por fecha de medición e identificador.
   páginas. En páginas siguientes conserva el período devuelto mediante
   `from_at` y `to_at`, la unidad y el contexto. `next_offset: null` indica que
   terminó la consulta. Sin coincidencias, `points` es una lista vacía.
-- La API no interpola, inventa ni predice mediciones. La gráfica y sus controles
-  de zoom o navegación corresponden a la integración de la interfaz.
+- La API no interpola, inventa ni predice mediciones. La vista de evolución está disponible en `/glucose/` y permite explorar intervalos con los filtros de fecha.
