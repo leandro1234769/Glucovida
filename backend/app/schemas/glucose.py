@@ -145,7 +145,7 @@ class GlucoseMeasurementDelete(BaseModel):
         return self
 
 
-class GlucoseStatisticsQuery(GlucosePeriodQuery):
+class GlucoseDisplayQuery(GlucosePeriodQuery):
     unit: GlucoseUnit = "mg/dL"
 
     @model_validator(mode="after")
@@ -164,3 +164,24 @@ class GlucoseStatisticsResponse(BaseModel):
     average: Decimal | None
     minimum: Decimal | None
     maximum: Decimal | None
+
+
+class GlucoseEvolutionQuery(GlucoseDisplayQuery):
+    days: Literal["7", "30", "90"] | None = None
+    limit: Annotated[int, Field(ge=1, le=500)] = 200
+    offset: Annotated[int, Field(ge=0, le=2_147_483_647)] = 0
+
+    @model_validator(mode="after")
+    def require_single_period(self):
+        if self.days is not None and self.from_at is not None:
+            raise ValueError("Provide a preset or an explicit interval")
+        return self
+
+
+class GlucoseEvolutionResponse(BaseModel):
+    from_at: Annotated[AwareDatetime, AfterValidator(normalize_timestamp)]
+    to_at: Annotated[AwareDatetime, AfterValidator(normalize_timestamp)]
+    unit: GlucoseUnit
+    context: GlucoseContext | None
+    points: list[GlucoseMeasurementSummary]
+    next_offset: int | None

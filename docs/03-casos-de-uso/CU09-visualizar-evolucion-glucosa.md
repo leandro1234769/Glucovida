@@ -190,3 +190,22 @@ La gráfica no enviará mediciones a servicios de terceros sin autorización y n
 - Registrar alimentos consumidos.
 - Recomendar dietas o tratamientos.
 - Presentar umbrales clínicos como alertas automáticas.
+
+## Contrato HTTP en desarrollo y pruebas
+
+`GET /api/v1/glucose/evolution` requiere una sesión Bearer vigente y autorización
+de salud. Devuelve únicamente puntos de mediciones registradas y vigentes del
+titular, en orden ascendente por fecha de medición e identificador.
+
+- Selecciona `days=7|30|90` (30 por defecto) o indica `from_at` y `to_at` juntos,
+  con hora y desplazamiento UTC. Los límites son inclusivos. Admite `context`
+  y `unit=mg/dL|mmol/L`. Por defecto presenta mg/dL.
+- La respuesta contiene el período aplicado, la unidad, el contexto, `points`
+  y `next_offset`. Cada punto incluye ID, momento, contexto y valor de
+  presentación a dos decimales. La conversión usa el mismo factor de CU08.
+- Usa `limit` (de 1 a 500, 200 por defecto) y `offset` para recuperar todas las
+  páginas. En páginas siguientes conserva el período devuelto mediante
+  `from_at` y `to_at`, la unidad y el contexto. `next_offset: null` indica que
+  terminó la consulta. Sin coincidencias, `points` es una lista vacía.
+- La API no interpola, inventa ni predice mediciones. La gráfica y sus controles
+  de zoom o navegación corresponden a la integración de la interfaz.

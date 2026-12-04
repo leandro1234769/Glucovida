@@ -13,13 +13,13 @@ from app.application.auth.consent import HealthDataAuthorizationRequired
 from app.application.auth.session_activity import SessionExpired
 from app.application.glucose.measurements import (
     DuplicateMeasurement, MeasurementNotFound, MeasurementTimeInvalid, StaleMeasurement,
-    delete_measurement, edit_measurement, get_measurement, get_statistics, list_measurements, record_measurement,
+    delete_measurement, edit_measurement, get_evolution, get_measurement, get_statistics, list_measurements, record_measurement,
 )
 from app.database.session import get_db
 from app.infrastructure.security.access_tokens import AccessClaims
 from app.schemas.glucose import (
-    GlucoseHistoryQuery, GlucoseHistoryResponse, GlucoseMeasurementInput, GlucoseMeasurementResponse,
-    GlucoseMeasurementDelete, GlucoseMeasurementUpdate, GlucoseStatisticsQuery, GlucoseStatisticsResponse,
+    GlucoseDisplayQuery, GlucoseEvolutionQuery, GlucoseEvolutionResponse, GlucoseHistoryQuery, GlucoseHistoryResponse, GlucoseMeasurementInput, GlucoseMeasurementResponse,
+    GlucoseMeasurementDelete, GlucoseMeasurementUpdate, GlucoseStatisticsResponse,
 )
 
 
@@ -87,7 +87,7 @@ async def read_statistics(
     claims: Annotated[AccessClaims, Depends(require_access_session)],
     session: Annotated[AsyncSession, Depends(get_db)],
 ) -> GlucoseStatisticsResponse:
-    filters = _read_query(request, GlucoseStatisticsQuery)
+    filters = _read_query(request, GlucoseDisplayQuery)
     with _history_errors():
         result = await get_statistics(
             session, claims, filters, required_version=request.app.state.health_data_version,
@@ -96,6 +96,22 @@ async def read_statistics(
     response.headers["Cache-Control"] = "no-store"
     return result
 
+
+
+@router.get("/evolution", response_model=GlucoseEvolutionResponse)
+async def read_evolution(
+    request: Request, response: Response,
+    claims: Annotated[AccessClaims, Depends(require_access_session)],
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> GlucoseEvolutionResponse:
+    filters = _read_query(request, GlucoseEvolutionQuery)
+    with _history_errors():
+        result = await get_evolution(
+            session, claims, filters, required_version=request.app.state.health_data_version,
+            environment=request.app.state.health_data_environment,
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return result
 
 
 @router.get("/measurements", response_model=GlucoseHistoryResponse)

@@ -1143,6 +1143,42 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
                 {"user_id": str(owner.user_id)},
             ):
                 assert (await http.get(statistics_url, params=invalid, headers=two)).status_code == 400
+
+            evolution_url = "/api/v1/glucose/evolution"
+            assert (await http.get(evolution_url)).status_code == 401
+            own_evolution = await http.get(evolution_url, headers=one)
+            assert own_evolution.status_code == 200 and own_evolution.headers["cache-control"] == "no-store"
+            assert len(own_evolution.json()["points"]) == 1
+            assert own_evolution.json()["points"][0]["id"] == remaining.json()["items"][0]["id"]
+
+            for preset in (None, 7, 30, 90):
+                params = {} if preset is None else {"days": preset}
+                evolution = (await http.get(evolution_url, headers=two, params=params)).json()
+                assert datetime.fromisoformat(evolution["to_at"]) - datetime.fromisoformat(evolution["from_at"]) == timedelta(days=preset or 30)
+                assert [point["id"] for point in evolution["points"]] == [older_id, other_id]
+                assert evolution["next_offset"] is None
+
+            first_page = (await http.get(evolution_url, headers=two, params={
+                "limit": 1, "unit": "mmol/L",
+            })).json()
+            assert first_page["points"][0]["id"] == older_id
+            assert first_page["points"][0]["value"] == "1.10" and first_page["next_offset"] == 1
+            next_page = (await http.get(evolution_url, headers=two, params={
+                "limit": 1, "unit": "mmol/L", "offset": first_page["next_offset"],
+                "from_at": first_page["from_at"], "to_at": first_page["to_at"],
+            })).json()
+            assert next_page["points"][0]["id"] == other_id
+            assert next_page["points"][0]["value"] == "6.85" and next_page["next_offset"] is None
+            assert (await http.get(f"{url}/{other_id}", headers=two)).json()["value"] == "123.45"
+
+            exact_points = (await http.get(evolution_url, params={**period, "context": "fasting"}, headers=two)).json()
+            assert [point["id"] for point in exact_points["points"]] == [other_id]
+            empty_points = (await http.get(evolution_url, params={**period, "context": "other"}, headers=two)).json()
+            assert empty_points["points"] == [] and empty_points["next_offset"] is None
+            for invalid in ({"days": 14}, {"days": 7, **period}, {"from_at": period["from_at"]},
+                            {"limit": 501}, {"user_id": str(owner.user_id)}):
+                assert (await http.get(evolution_url, params=invalid, headers=two)).status_code == 400
+
             with engine.connect() as connection:
                 tombstone = connection.execute(select(GlucoseMeasurement.__table__).where(
                     GlucoseMeasurement.id == UUID(primary_id),
@@ -1167,6 +1203,7 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
             assert (await http.get(url, headers=two)).status_code == 403
             assert (await http.get(f"{url}/{other_id}", headers=two)).status_code == 403
             assert (await http.get(statistics_url, headers=two)).status_code == 403
+            assert (await http.get(evolution_url, headers=two)).status_code == 403
             assert (await http.patch(f"{url}/{other_id}", json=edit, headers=two)).status_code == 403
 
             with engine.begin() as connection:
@@ -1185,6 +1222,7 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
             assert (await http.get(url, headers=one)).status_code == 401
             assert (await http.get(f"{url}/{primary_id}", headers=one)).status_code == 401
             assert (await http.get(statistics_url, headers=one)).status_code == 401
+            assert (await http.get(evolution_url, headers=one)).status_code == 401
             assert (await http.patch(edit_url, json=edit, headers=one)).status_code == 401
             assert (await http.request("DELETE", edit_url, json=confirmation, headers=one)).status_code == 401
 

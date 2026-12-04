@@ -11,9 +11,9 @@ from app.infrastructure.security.access_tokens import AccessClaims
 from app.legal.catalog import Environment
 from app.models import AuditEvent, GlucoseMeasurement, GlucoseMeasurementEdit
 from app.schemas.glucose import (
-    GlucoseHistoryQuery, GlucoseHistoryResponse, GlucoseMeasurementDelete, GlucoseMeasurementInput,
+    GlucoseDisplayQuery, GlucoseEvolutionQuery, GlucoseEvolutionResponse, GlucoseHistoryQuery, GlucoseHistoryResponse, GlucoseMeasurementDelete, GlucoseMeasurementInput,
     GlucoseMeasurementFields, GlucoseMeasurementResponse, GlucoseMeasurementSummary,
-    GlucoseMeasurementUpdate, GlucoseStatisticsQuery, GlucoseStatisticsResponse,
+    GlucoseMeasurementUpdate, GlucoseStatisticsResponse, GlucoseUnit,
 )
 
 
@@ -210,7 +210,7 @@ _MG_DL_PER_MMOL_L = Decimal("18.0182")
 
 
 async def get_statistics(
-    session: AsyncSession, claims: AccessClaims, filters: GlucoseStatisticsQuery, *,
+    session: AsyncSession, claims: AccessClaims, filters: GlucoseDisplayQuery, *,
     required_version: str, environment: Environment,
 ) -> GlucoseStatisticsResponse:
     measurement = GlucoseMeasurement
@@ -221,11 +221,7 @@ async def get_statistics(
             end = await session.scalar(select(func.clock_timestamp()))
         start = filters.from_at if filters.from_at is not None else end - timedelta(days=30)
 
-        if filters.unit == "mg/dL":
-            converted = measurement.value * _MG_DL_PER_MMOL_L
-        else:
-            converted = measurement.value / _MG_DL_PER_MMOL_L
-        value = case((measurement.unit == filters.unit, measurement.value), else_=converted)
+        value = _display_value(filters.unit)
         statement = select(
             func.count(),
             func.round(func.avg(value), 2),
@@ -245,4 +241,52 @@ async def get_statistics(
     return GlucoseStatisticsResponse(
         from_at=start, to_at=end, context=filters.context, unit=filters.unit,
         count=count, average=average, minimum=minimum, maximum=maximum,
+    )
+
+
+def _display_value(unit: GlucoseUnit):
+    measurement = GlucoseMeasurement
+    if unit == "mg/dL":
+        converted = measurement.value * _MG_DL_PER_MMOL_L
+    else:
+        converted = measurement.value / _MG_DL_PER_MMOL_L
+    return case((measurement.unit == unit, measurement.value), else_=converted)
+
+
+async def get_evolution(
+    session: AsyncSession, claims: AccessClaims, filters: GlucoseEvolutionQuery, *,
+    required_version: str, environment: Environment,
+) -> GlucoseEvolutionResponse:
+    measurement = GlucoseMeasurement
+    async with session.begin():
+        owner_id = await _authorized_owner(session, claims, required_version, environment)
+        end = filters.to_at
+        if end is None:
+            end = await session.scalar(select(func.clock_timestamp()))
+        start = filters.from_at if filters.from_at is not None else end - timedelta(days=int(filters.days or "30"))
+
+        statement = select(
+            measurement.id, func.round(_display_value(filters.unit), 2).label("value"),
+            measurement.measured_at, measurement.context,
+        ).where(
+            measurement.user_id == owner_id,
+            measurement.deleted_at.is_(None),
+            measurement.measured_at >= start,
+            measurement.measured_at <= end,
+            measurement.unit.in_(("mg/dL", "mmol/L")),
+        )
+        if filters.context is not None:
+            statement = statement.where(measurement.context == filters.context)
+        rows = (await session.execute(
+            statement.order_by(measurement.measured_at, measurement.id)
+            .offset(filters.offset).limit(filters.limit + 1)
+        )).mappings().all()
+
+    return GlucoseEvolutionResponse(
+        from_at=start, to_at=end, context=filters.context, unit=filters.unit,
+        points=[
+            GlucoseMeasurementSummary.model_validate({**row, "unit": filters.unit})
+            for row in rows[:filters.limit]
+        ],
+        next_offset=filters.offset + filters.limit if len(rows) > filters.limit else None,
     )
