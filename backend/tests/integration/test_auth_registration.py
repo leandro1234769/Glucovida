@@ -1111,6 +1111,38 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
             assert len(remaining.json()["items"]) == 1
             assert remaining.json()["items"][0]["id"] != primary_id
             assert len((await http.get(url, headers=two)).json()["items"]) == 2
+
+            statistics_url = "/api/v1/glucose/statistics"
+            assert (await http.get(statistics_url)).status_code == 401
+            own_stats = await http.get(statistics_url, headers=one)
+            assert own_stats.status_code == 200 and own_stats.headers["cache-control"] == "no-store"
+            own = own_stats.json()
+            assert own["count"] == 1 and own["average"] == "123.45"
+            assert datetime.fromisoformat(own["to_at"]) - datetime.fromisoformat(own["from_at"]) == timedelta(days=30)
+
+            mixed_stats = await http.get(statistics_url, headers=two)
+            assert mixed_stats.status_code == 200
+            mixed = mixed_stats.json()
+            assert (mixed["unit"], mixed["count"], mixed["average"], mixed["minimum"], mixed["maximum"]) == (
+                "mg/dL", 2, "71.64", "19.82", "123.45",
+            )
+            mmol = (await http.get(statistics_url, params={"unit": "mmol/L"}, headers=two)).json()
+            assert (mmol["unit"], mmol["count"], mmol["average"], mmol["minimum"], mmol["maximum"]) == (
+                "mmol/L", 2, "3.98", "1.10", "6.85",
+            )
+            assert (await http.get(f"{url}/{older_id}", headers=two)).json()["value"] == "1.1"
+
+            period = {"from_at": measured.isoformat(), "to_at": measured.isoformat()}
+            exact = (await http.get(statistics_url, params={**period, "context": "fasting"}, headers=two)).json()
+            assert exact["count"] == 1 and exact["context"] == "fasting"
+            empty = (await http.get(statistics_url, params={**period, "context": "other"}, headers=two)).json()
+            assert (empty["count"], empty["average"], empty["minimum"], empty["maximum"]) == (0, None, None, None)
+            for invalid in (
+                {"from_at": measured.isoformat()}, {"unit": "invalid"},
+                {"from_at": measured.isoformat(), "to_at": (measured - timedelta(days=1)).isoformat()},
+                {"user_id": str(owner.user_id)},
+            ):
+                assert (await http.get(statistics_url, params=invalid, headers=two)).status_code == 400
             with engine.connect() as connection:
                 tombstone = connection.execute(select(GlucoseMeasurement.__table__).where(
                     GlucoseMeasurement.id == UUID(primary_id),
@@ -1134,6 +1166,7 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
             assert (await http.post(url, json=data, headers=two)).status_code == 403
             assert (await http.get(url, headers=two)).status_code == 403
             assert (await http.get(f"{url}/{other_id}", headers=two)).status_code == 403
+            assert (await http.get(statistics_url, headers=two)).status_code == 403
             assert (await http.patch(f"{url}/{other_id}", json=edit, headers=two)).status_code == 403
 
             with engine.begin() as connection:
@@ -1151,6 +1184,7 @@ def test_http_create_glucose_measurement_requires_consent_and_isolates_accounts(
             assert (await http.post(url, json=data, headers=one)).status_code == 401
             assert (await http.get(url, headers=one)).status_code == 401
             assert (await http.get(f"{url}/{primary_id}", headers=one)).status_code == 401
+            assert (await http.get(statistics_url, headers=one)).status_code == 401
             assert (await http.patch(edit_url, json=edit, headers=one)).status_code == 401
             assert (await http.request("DELETE", edit_url, json=confirmation, headers=one)).status_code == 401
 

@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.auth.consent import require_health_data_authorization
@@ -13,7 +13,7 @@ from app.models import AuditEvent, GlucoseMeasurement, GlucoseMeasurementEdit
 from app.schemas.glucose import (
     GlucoseHistoryQuery, GlucoseHistoryResponse, GlucoseMeasurementDelete, GlucoseMeasurementInput,
     GlucoseMeasurementFields, GlucoseMeasurementResponse, GlucoseMeasurementSummary,
-    GlucoseMeasurementUpdate,
+    GlucoseMeasurementUpdate, GlucoseStatisticsQuery, GlucoseStatisticsResponse,
 )
 
 
@@ -204,3 +204,45 @@ async def delete_measurement(
             event_type="glucose_measurement_deleted", outcome="success",
             event_metadata={"measurement_id": str(measurement.id)},
         ))
+
+
+_MG_DL_PER_MMOL_L = Decimal("18.0182")
+
+
+async def get_statistics(
+    session: AsyncSession, claims: AccessClaims, filters: GlucoseStatisticsQuery, *,
+    required_version: str, environment: Environment,
+) -> GlucoseStatisticsResponse:
+    measurement = GlucoseMeasurement
+    async with session.begin():
+        owner_id = await _authorized_owner(session, claims, required_version, environment)
+        end = filters.to_at
+        if end is None:
+            end = await session.scalar(select(func.clock_timestamp()))
+        start = filters.from_at if filters.from_at is not None else end - timedelta(days=30)
+
+        if filters.unit == "mg/dL":
+            converted = measurement.value * _MG_DL_PER_MMOL_L
+        else:
+            converted = measurement.value / _MG_DL_PER_MMOL_L
+        value = case((measurement.unit == filters.unit, measurement.value), else_=converted)
+        statement = select(
+            func.count(),
+            func.round(func.avg(value), 2),
+            func.round(func.min(value), 2),
+            func.round(func.max(value), 2),
+        ).where(
+            measurement.user_id == owner_id,
+            measurement.deleted_at.is_(None),
+            measurement.measured_at >= start,
+            measurement.measured_at <= end,
+            measurement.unit.in_(("mg/dL", "mmol/L")),
+        )
+        if filters.context is not None:
+            statement = statement.where(measurement.context == filters.context)
+        count, average, minimum, maximum = (await session.execute(statement)).one()
+
+    return GlucoseStatisticsResponse(
+        from_at=start, to_at=end, context=filters.context, unit=filters.unit,
+        count=count, average=average, minimum=minimum, maximum=maximum,
+    )

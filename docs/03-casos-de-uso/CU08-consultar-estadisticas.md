@@ -191,3 +191,18 @@ El sistema no debe construir perfiles de alimentación a partir de las consultas
 - Registro de consumo de alimentos.
 - Recomendaciones nutricionales, dietas o tratamientos.
 - Indicadores adicionales que no hayan sido incluidos en el alcance vigente.
+
+## Contrato HTTP en desarrollo y pruebas
+
+- `GET /api/v1/glucose/statistics` requiere sesión Bearer vigente y autorización
+  de salud. Solo incluye las mediciones vigentes del titular.
+- Admite `context` y `unit` (`mg/dL` por defecto o `mmol/L`). El período
+  predeterminado comprende los últimos 30 días. Para un intervalo personalizado,
+  envía `from_at` y `to_at` juntos como instantes con desplazamiento UTC. Ambos
+  límites son inclusivos. Los filtros inválidos devuelven `400`.
+- Devuelve `count`, `average`, `minimum`, `maximum`, `from_at`, `to_at`,
+  `context` y `unit`. Cuando `count` es cero, los tres agregados son `null`.
+  Los decimales se devuelven como cadenas, redondeados a dos posiciones después
+  de calcular los agregados. La respuesta utiliza `Cache-Control: no-store`.
+- Para la presentación, el backend convierte con 18,0182 mg/dL por mmol/L y
+  conserva intactas las mediciones originales. [Tabla de conversión](https://extranet.who.int/ncdccs/Data/DMA_B6_Diabetes%20and%20Hypertension%20Management%20Manual%2015%20Mar%202011-%20Final2%5B3%5D.pdf#page=108)

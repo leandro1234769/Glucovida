@@ -108,20 +108,23 @@ class GlucoseMeasurementResponse(GlucoseMeasurementSummary):
     version: int
 
 
-class GlucoseHistoryQuery(BaseModel):
+class GlucosePeriodQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     from_at: MeasurementTimestamp | None = None
     to_at: MeasurementTimestamp | None = None
     context: GlucoseContext | None = None
-    order: Literal["asc", "desc"] = "desc"
-    limit: Annotated[int, Field(ge=1, le=100)] = 25
-    offset: Annotated[int, Field(ge=0, le=2_147_483_647)] = 0
 
     @model_validator(mode="after")
     def validate_interval(self):
         if self.from_at is not None and self.to_at is not None and self.from_at > self.to_at:
             raise ValueError("from_at must be before or equal to to_at")
         return self
+
+
+class GlucoseHistoryQuery(GlucosePeriodQuery):
+    order: Literal["asc", "desc"] = "desc"
+    limit: Annotated[int, Field(ge=1, le=100)] = 25
+    offset: Annotated[int, Field(ge=0, le=2_147_483_647)] = 0
 
 
 class GlucoseHistoryResponse(BaseModel):
@@ -140,3 +143,24 @@ class GlucoseMeasurementDelete(BaseModel):
         if not self.confirm:
             raise ValueError("Explicit confirmation is required")
         return self
+
+
+class GlucoseStatisticsQuery(GlucosePeriodQuery):
+    unit: GlucoseUnit = "mg/dL"
+
+    @model_validator(mode="after")
+    def require_complete_interval(self):
+        if (self.from_at is None) != (self.to_at is None):
+            raise ValueError("Provide both interval boundaries")
+        return self
+
+
+class GlucoseStatisticsResponse(BaseModel):
+    from_at: Annotated[AwareDatetime, AfterValidator(normalize_timestamp)]
+    to_at: Annotated[AwareDatetime, AfterValidator(normalize_timestamp)]
+    context: GlucoseContext | None
+    unit: GlucoseUnit
+    count: int
+    average: Decimal | None
+    minimum: Decimal | None
+    maximum: Decimal | None
