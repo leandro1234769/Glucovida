@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the GlucoVida retention purge every hour
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+Unit=glucovida-purge.service
+
+[Install]
+WantedBy=timers.target

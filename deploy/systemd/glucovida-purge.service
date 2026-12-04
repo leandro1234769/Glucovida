@@ -1,0 +1,18 @@
+[Unit]
+Description=GlucoVida measurement retention purge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=glucovida
+Group=glucovida
+WorkingDirectory=/opt/glucovida/backend
+EnvironmentFile=/etc/glucovida/purge.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/glucovida/backend/.venv/bin/python -m app.application.glucose.purge --batch-size 1000
+TimeoutStartSec=10min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true

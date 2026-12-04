@@ -194,3 +194,5 @@ La eliminación lógica no equivale a la eliminación física inmediata. El sist
 - La reversión de la migración se bloquea cuando existe historial de
   eliminación o depuración para preservar la evidencia y evitar que
   reaparezcan mediciones eliminadas.
+
+[Configuración del temporizador de depuración en el despliegue](../../deploy/README.md).
